@@ -40,7 +40,7 @@ flowchart TD
 - [x] Locked spec (docs/spec.md)
 - [x] Synthetic data generator: invoices, ledger with planted problems, ground truth labels, reference rules
 - [ ] Extraction (in progress: built and unit tested with mocks, first sample run done, not yet evaluated)
-- [ ] Ledger matcher
+- [x] Ledger matcher (built, tested for exact agreement with the reference rules)
 - [ ] Cost cap
 - [ ] Audit log
 - [ ] Human review queue

@@ -2,32 +2,18 @@
 
 from __future__ import annotations
 
-import csv
 import json
 import random
 from collections import Counter
 from pathlib import Path
 
-from docagent.schema import LEDGER_COLUMNS, LedgerRow
+from docagent.ledger import write_ledger
 from docagent.generator.build import Dataset, generate_dataset, stratum
 
 LEDGER_FILE = "ledger.csv"
 GROUND_TRUTH_FILE = "ground_truth.jsonl"
 INVOICE_DIR = "invoices"
 MANIFEST_FILE = "manifest.json"
-
-
-def _cell(value: object) -> str:
-    return "" if value is None else str(value)
-
-
-def write_ledger(rows: list[LedgerRow], path: Path) -> None:
-    with path.open("w", newline="", encoding="utf-8") as fh:
-        w = csv.writer(fh)
-        w.writerow(LEDGER_COLUMNS)
-        for r in rows:
-            d = r.model_dump(mode="json")
-            w.writerow([_cell(d[c]) for c in LEDGER_COLUMNS])
 
 
 def ground_truth_records(ds: Dataset) -> list[dict]:
