@@ -159,8 +159,21 @@ def test_po_rules(inv_po, led_po, expected):
     assert outcome(make_invoice(po_number=inv_po), [make_row(po_number=led_po)]) == expected
 
 
-def test_cancelled():
-    assert outcome(rows=[make_row(status="cancelled")]) == (MISMATCH, ["cancelled_in_ledger"])
+@pytest.mark.parametrize("status", ["cancelled", "Canceled", " VOID ", "voided", "Cancelled"])
+def test_cancelled_statuses(status):
+    assert outcome(rows=[make_row(status=status)]) == (MISMATCH, ["cancelled_in_ledger"])
+
+
+@pytest.mark.parametrize("status", ["open", "approved", "paid", "voidable", "cancel pending"])
+def test_other_statuses_are_not_cancelled(status):
+    assert outcome(rows=[make_row(status=status)]) == (MATCH, [])
+
+
+def test_currency_compared_uppercased_and_stripped_on_both_sides():
+    # Pydantic already uppercases InvoiceFields.currency, so build one that skips validation.
+    inv = make_invoice().model_copy(update={"currency": " aud "})
+    assert outcome(inv, [make_row(currency="Aud ")]) == (MATCH, [])
+    assert outcome(rows=[make_row(currency=" nzd")]) == (MISMATCH, ["currency_mismatch"])
 
 
 def test_invoice_number_normalised_for_case_and_whitespace():

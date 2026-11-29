@@ -15,7 +15,7 @@ SAMPLE_INVOICE_URL = (
 )
 
 
-def test_models():
+def check_models():
     token_provider = get_bearer_token_provider(
         credential, "https://cognitiveservices.azure.com/.default"
     )
@@ -43,7 +43,7 @@ def test_models():
         )
 
 
-def test_document_intelligence():
+def check_document_intelligence():
     client = DocumentIntelligenceClient(os.environ["DOCINTEL_ENDPOINT"], credential)
     poller = client.begin_analyze_document(
         "prebuilt-invoice", AnalyzeDocumentRequest(url_source=SAMPLE_INVOICE_URL)
@@ -58,7 +58,7 @@ def test_document_intelligence():
             print(f"  {name}: not found")
 
 
-def test_storage():
+def check_storage():
     service = BlobServiceClient(os.environ["STORAGE_ACCOUNT_URL"], credential)
     container = service.get_container_client(os.environ["STORAGE_CONTAINER"])
     blob_name = "smoke-test.txt"
@@ -71,9 +71,9 @@ def test_storage():
 
 if __name__ == "__main__":
     checks = [
-        ("Models (gpt-5-mini and gpt-5)", test_models),
-        ("Document Intelligence (prebuilt-invoice)", test_document_intelligence),
-        ("Blob Storage", test_storage),
+        ("Models (gpt-5-mini and gpt-5)", check_models),
+        ("Document Intelligence (prebuilt-invoice)", check_document_intelligence),
+        ("Blob Storage", check_storage),
     ]
     results = []
     for label, check in checks:

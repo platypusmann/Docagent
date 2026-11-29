@@ -38,6 +38,8 @@ REASON_CODES = (
     "cancelled_in_ledger", "internal_check_failed", "low_confidence",
     "missing_required_field", "budget_exhausted",
 )
+# Ledger statuses that count as cancelled (spec 5, ledger status row), compared lowercased.
+CANCELLED_STATUSES = frozenset({"cancelled", "canceled", "void", "voided"})
 RUNTIME_ONLY_CODES = ("low_confidence", "missing_required_field", "budget_exhausted")
 
 # Spec 5: strip Pty Ltd, Proprietary, Limited, Ltd, Inc, LLC, Co and punctuation.
@@ -95,7 +97,7 @@ def _swapped(d: date) -> date | None:
 
 
 def _is_aud(inv: InvoiceFields) -> bool:
-    return inv.currency == "AUD"
+    return inv.currency.strip().upper() == "AUD"
 
 
 # ---------------------------------------------------------- internal checks
@@ -245,7 +247,7 @@ def expected_outcome(
             if not (row.abn and inv.abn and normalise_abn(row.abn) == normalise_abn(inv.abn)):
                 flag("abn_mismatch", MISMATCH)
 
-        if inv.currency != row.currency.upper():
+        if inv.currency.strip().upper() != row.currency.strip().upper():
             flag("currency_mismatch", MISMATCH)
 
         # Spec 5: ledger amount includes GST. Review-band differences reuse
@@ -266,7 +268,7 @@ def expected_outcome(
             # Spec 5: missing on one side only is review, both present and different is mismatch.
             flag("po_mismatch", MISMATCH if inv_po and led_po else HUMAN_REVIEW)
 
-        if row.status.strip().lower() == "cancelled":
+        if row.status.strip().lower() in CANCELLED_STATUSES:
             flag("cancelled_in_ledger", MISMATCH)
 
     # Duplicate rule 2 (spec 5): same vendor, same total, dates within 7 days,
