@@ -1,0 +1,9 @@
+azure-ai-projects
+azure-ai-documentintelligence
+azure-identity
+azure-storage-blob
+azure-monitor-opentelemetry
+openai
+pydantic
+pytest
+python-dotenv
