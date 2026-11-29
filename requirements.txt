@@ -7,3 +7,8 @@ openai
 pydantic
 pytest
 python-dotenv
+reportlab
+pypdfium2
+pillow
+numpy
+rapidfuzz

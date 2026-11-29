@@ -1,0 +1,132 @@
+# docagent: locked spec (phase 1)
+
+Locked 29/11/2026, updated the same day after the generator build. Confidence and vendor thresholds are provisional until eval tuning on a dev split.
+
+## 1. Schema
+
+```python
+from datetime import date
+from decimal import Decimal
+from pydantic import BaseModel
+
+class LineItem(BaseModel):
+    description: str              # required
+    quantity: Decimal | None      # optional, service lines often show only an amount
+    unit_price: Decimal | None    # optional
+    amount: Decimal               # required, line total excluding GST
+
+class InvoiceFields(BaseModel):
+    vendor_name: str              # required
+    abn: str | None               # required when currency is AUD, 11 digits, checksum validated
+    invoice_number: str           # required, trimmed and uppercased
+    invoice_date: date            # required
+    due_date: date | None         # optional
+    currency: str                 # required, ISO 4217 code
+    subtotal: Decimal | None      # optional, can be derived
+    gst: Decimal                  # required, 0 allowed
+    total: Decimal                # required
+    po_number: str | None         # optional
+    line_items: list[LineItem]    # required, at least one line
+```
+
+- Money is Decimal, never float. The LLM returns money as strings and Pydantic parses them.
+- Per-field confidence lives in a wrapper next to the fields, not in this schema, so both tiers return exactly this shape.
+- Phase 1 has no line-level description or quantity scoring. That moves to phase 2 with contracts.
+
+## 2. Line items (control, not a reporting field)
+
+- Extracted by Document Intelligence only. Sent to the LLM only when the line sum check fails.
+- Generator caps invoices at 8 lines so they stay on one page.
+- Scored on line count accuracy plus precision and recall over line amounts treated as a multiset.
+
+## 3. Internal checks
+
+Run after extraction and before the ledger lookup. Any failure goes to human review with reason internal_check_failed.
+
+1. subtotal plus gst equals total, within 1 cent
+2. gst is 10 percent of subtotal within 1 cent, or 0 (AUD only)
+3. ABN checksum is valid (AUD only)
+4. Line amounts add up to the subtotal, within 1 cent
+5. quantity times unit_price equals amount on each line where both are present, within 1 cent
+6. due_date is on or after invoice_date
+
+## 4. Ledger
+
+Columns: vendor, abn, invoice_number, invoice_date, due_date, currency, amount, gst, po_number, status.
+
+- Due date is stored but not matched.
+- Line items are not in the ledger.
+
+## 5. Matching rules (deterministic code, no LLM)
+
+Lookup key is invoice_number plus vendor. Vendor means ABN for AUD invoices and fuzzy vendor name for foreign ones. Invoice numbers are normalised for case and whitespace only.
+
+If the exact normalised lookup misses, retry with separators (spaces, hyphens, slashes, dots) stripped. A hit on the retry goes to human review with reason invoice_number_variant. It is never merged silently.
+
+Ledger amount includes GST. GST is also stored in its own column.
+
+| Field | Match | Human review | Mismatch |
+|---|---|---|---|
+| ABN | Exact | | Different |
+| Vendor name | rapidfuzz score 90+ | 75 to 89 | Under 75 (unknown vendor) |
+| Currency | Exact | | Different |
+| Total and GST | Within 1 cent | 1 cent to $1 | Over $1 |
+| Invoice date | Same day | Day and month swapped, or 1 to 3 days off | Over 3 days |
+| PO number | Exact, or missing on both | Missing on one side only | Different |
+| Ledger status | Not cancelled | | Cancelled |
+| Ledger record | Found | Found only on separator-stripped retry | Not found, vendor known (not_in_ledger) |
+
+- Vendor names are compared with rapidfuzz token_sort_ratio after stripping Pty Ltd, Proprietary, Limited, Ltd, Inc, LLC, Co and punctuation. WRatio is not used because it scores truncated names too high.
+- Same vendor name with a different ABN is abn_mismatch (vendor impersonation pattern).
+- Review-band amount and GST differences reuse amount_mismatch and gst_mismatch with decision human_review.
+
+Duplicate checks:
+
+1. Two or more ledger rows with the same invoice number and vendor, or an invoice already processed in this run, is a mismatch (duplicate). A single ledger row is the record the invoice is meant to match.
+2. Same vendor, same total, invoice dates within 7 days, different invoice number goes to human review (near_duplicate).
+
+Final decision: mismatch if any rule mismatches, else human review if any rule is in the review band, else match.
+
+## 6. Routing
+
+1. Document Intelligence runs prebuilt-invoice.
+2. Tier 1 (gpt-5-mini, reasoning minimal) normalises header fields into the schema.
+3. Code validates: Pydantic parsing, required fields, internal checks.
+4. On failure or low confidence, escalate to Tier 2 (gpt-5) with Document Intelligence text, the page image and the failed check as context.
+5. If Tier 2 still fails, go to human review.
+6. Clean fields go to ledger matching.
+7. Before every costed action, BudgetGuard computes worst-case cost (page image tokens and max_completion_tokens included). If the next action is unaffordable, go to human review with budget_exhausted.
+
+Confidence routing on critical fields (vendor_name, abn, invoice_number, invoice_date, gst, total), using the lowest Document Intelligence confidence:
+
+| Lowest critical confidence | Route |
+|---|---|
+| 0.90 or above | Tier 1 only |
+| Below 0.90 | Tier 2 with page image, subject to BudgetGuard |
+
+Below 0.70 is still tracked separately in the eval, to see how often Tier 2 rescues very low reads.
+
+## 7. Decisions and reason codes
+
+Decisions: match (auto-approve), mismatch (confident something is wrong, flagged), human_review (not confident either way).
+
+Every mismatch and human_review decision carries one or more reason codes. A match carries none.
+
+amount_mismatch, gst_mismatch, abn_mismatch, currency_mismatch, po_mismatch, date_drift, date_swap, duplicate, near_duplicate, unknown_vendor, vendor_borderline, not_in_ledger, invoice_number_variant, cancelled_in_ledger, internal_check_failed, low_confidence, missing_required_field, budget_exhausted
+
+low_confidence, missing_required_field and budget_exhausted only arise at runtime, so ground truth never contains them. Ground truth assumes perfectly read fields.
+
+Eval reports detection rate per reason code, not just overall F1.
+
+## 8. Synthetic data
+
+- Foreign currency invoices are about 10 percent of the set. No ABN, no GST.
+- Planted problems: wrong amounts, GST errors, duplicates, near-duplicates, unknown vendors, date drift, day and month swaps, PO mismatches, cancelled ledger records, currency mismatches.
+- Every invoice prints line items, up to 8, on one page.
+- Ground truth has the expected fields, the expected decision and the expected reason codes per document.
+- Planted problems include invoice number separator variants (for example WOS 1001 against WOS-1001).
+
+## 9. Eval modes
+
+1. Matcher eval: ground truth fields go straight into the matcher, with no Document Intelligence or LLM calls. Free, so it runs on 1000 or more generated documents. Per-reason detection rates in the brief come from this mode.
+2. End-to-end eval: the 100 PDFs through the full pipeline. Measures field extraction accuracy, line item scoring, routing, Tier 2 rescue rate, human review rate, cost per document and latency. Costs one Document Intelligence page per document, against 500 free pages a month.

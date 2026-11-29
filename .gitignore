@@ -5,3 +5,5 @@ __pycache__/
 .pytest_cache/
 logs/
 CLAUDE.md
+data/synthetic*/
+*.egg-info/
