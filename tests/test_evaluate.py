@@ -1,0 +1,255 @@
+"""Evaluation metrics on hand-computed examples, test split refusals and the cap sweep. Offline."""
+
+from __future__ import annotations
+
+import json
+from datetime import date
+from decimal import Decimal as D
+
+import pytest
+
+from docagent import evaluate as ev
+from docagent.evaluate import INVALID, DecisionRow, abstain_cause, decision_metrics, field_metrics, line_metrics, \
+    norm_fields, norm_value, percentile, reason_code_metrics, rescue_counts, score_value, wilson
+from docagent.replay import Collection
+from test_collect_replay import Clients, collect, s, spec, write_dataset
+
+# ------------------------------------------------------------------ scoring rules
+
+
+def test_comparison_rules():
+    assert norm_value("vendor_name", "Echidna Engineering Pty. Ltd.") == norm_value("vendor_name", "ECHIDNA ENGINEERING PTY LTD")
+    assert norm_value("vendor_name", "Echidna") != norm_value("vendor_name", "Echidna Eng")
+    assert norm_value("invoice_number", " wos-1001 ") == norm_value("invoice_number", "WOS-1001")
+    assert norm_value("invoice_number", "WOS 1001") != norm_value("invoice_number", "WOS-1001")  # separators count
+    assert norm_value("abn", "51 824 753 556") == "51824753556"
+    assert norm_value("total", "1,234.50") == D("1234.5")
+    assert norm_value("total", D("1234.50")) == norm_value("total", "1234.5")
+    assert norm_value("invoice_date", "2026-03-09") == date(2026, 3, 9) == norm_value("invoice_date", date(2026, 3, 9))
+    assert norm_value("invoice_date", "09/03/2026") is INVALID
+    assert norm_value("total", "abc") is INVALID and norm_value("total", "") is None
+
+
+def test_foreign_invoice_without_gst_scores_as_zero():
+    f = norm_fields({"currency": "USD", "gst": None})
+    assert f["gst"] == D("0")
+    assert norm_fields({"currency": "AUD", "gst": None})["gst"] is None
+
+
+def test_score_value_cases():
+    assert score_value(None, None) == (0, 0, 0, 1)
+    assert score_value(None, "x") == (0, 1, 0, 0)
+    assert score_value("x", None) == (0, 0, 1, 0)
+    assert score_value("x", "x") == (1, 0, 0, 0)
+    assert score_value("x", "y") == (0, 1, 1, 0)  # wrong non-null: both a false positive and a false negative
+    assert score_value(D("1"), INVALID) == (0, 1, 1, 0)
+
+
+def _f(**kw):
+    return norm_fields(kw)
+
+
+def test_field_precision_and_recall():
+    pairs = [
+        (_f(vendor_name="Acme"), _f(vendor_name="ACME.")),  # tp
+        (_f(vendor_name="Bolt"), _f(vendor_name="Colt")),  # fp and fn
+        (_f(), _f()),  # tn
+        (_f(vendor_name="Dart"), _f()),  # fn
+    ]
+    m = field_metrics(pairs)["vendor_name"]
+    assert (m["tp"], m["fp"], m["fn"], m["tn"]) == (1, 1, 2, 1)
+    assert m["correct"]["k"] == 2 and m["correct"]["n"] == 4
+    assert m["precision"]["rate"] == 0.5 and m["recall"]["rate"] == pytest.approx(1 / 3)
+
+
+def test_line_metrics_multiset():
+    m = line_metrics([([D("200"), D("100")], [D("200"), D("50"), D("100")]),
+                      ([D("100"), D("100")], [D("100")])])
+    assert m["count_accuracy"]["k"] == 0
+    assert (m["amount_precision"]["k"], m["amount_precision"]["n"]) == (3, 4)
+    assert (m["amount_recall"]["k"], m["amount_recall"]["n"]) == (3, 4)
+
+
+def test_rescue_and_harm_counts():
+    c = rescue_counts([(False, True), (True, False), (True, True), (False, False), (False, True)])
+    assert c == {"rescue": 2, "harm": 1, "both_right": 1, "both_wrong": 1, "n": 5}
+
+
+ROWS = [
+    DecisionRow("match", [], "match", [], None),
+    DecisionRow("mismatch", ["po_mismatch"], "match", [], None),  # unsafe pass
+    DecisionRow("human_review", ["near_duplicate"], "match", [], None),  # unsafe pass
+    DecisionRow("match", [], "mismatch", ["date_drift"], None),  # false flag
+    DecisionRow("match", [], "human_review", ["budget_exhausted"], "budget"),  # false review, abstained
+    DecisionRow("match", [], "human_review", ["vendor_borderline"], None),  # false review
+    DecisionRow("mismatch", ["po_mismatch"], "mismatch", ["po_mismatch"], None),
+    DecisionRow("mismatch", ["duplicate"], "human_review", ["low_confidence"], "extraction"),
+]
+
+
+def test_decision_metrics_by_hand():
+    m = decision_metrics(ROWS)
+    assert m["unsafe_passes"] == 2 and m["false_flags"] == 1
+    assert m["false_reviews"] == 2 and m["false_reviews_abstained"] == 1
+    assert m["abstentions"] == {"extraction": 1, "budget_exhausted": 1}
+    assert (m["accuracy_non_abstained"]["k"], m["accuracy_non_abstained"]["n"]) == (2, 6)
+    assert (m["human_review_rate"]["k"], m["human_review_rate"]["n"]) == (3, 8)
+    assert m["confusion"]["match"] == {"match": 1, "mismatch": 1, "human_review": 2, "none": 0}
+    assert m["confusion"]["mismatch"] == {"match": 1, "mismatch": 1, "human_review": 1, "none": 0}
+    assert m["confusion"]["human_review"] == {"match": 1, "mismatch": 0, "human_review": 0, "none": 0}
+
+
+def test_both_f1_definitions_by_hand():
+    m = decision_metrics(ROWS)
+    mm = m["f1_mismatch_positive"]  # expected mismatch rows 2,7,8, predicted 4,7
+    assert (mm["tp"], mm["fp"], mm["fn"]) == (1, 1, 2) and mm["f1"] == pytest.approx(0.4)
+    nm = m["f1_not_match_positive"]  # expected not match 2,3,7,8, predicted not match 4,5,6,7,8
+    assert (nm["tp"], nm["fp"], nm["fn"]) == (2, 3, 2) and nm["f1"] == pytest.approx(4 / 9)
+
+
+def test_reason_codes_keep_abstentions_out_of_misses():
+    r = reason_code_metrics(ROWS)
+    assert (r["po_mismatch"]["expected"], r["po_mismatch"]["detected"], r["po_mismatch"]["missed"]) == (2, 1, 1)
+    assert r["duplicate"]["abstained"] == 1 and r["duplicate"]["missed"] == 0 and r["duplicate"]["detection"]["n"] == 0
+    assert r["date_drift"]["false_positive"] == 1
+    assert r["budget_exhausted"]["runtime_only"] is True
+
+
+def test_abstention_causes():
+    assert abstain_cause("extraction", "human_review", ["budget_exhausted"]) == "budget"
+    assert abstain_cause("extraction", "human_review", ["low_confidence"]) == "extraction"
+    assert abstain_cause("matcher", "human_review", ["near_duplicate"]) is None
+    assert abstain_cause("matcher", "match", []) is None
+
+
+def test_wilson_interval():
+    assert wilson(0, 0) is None
+    lo, hi = wilson(5, 10)
+    assert lo == pytest.approx(0.2366, abs=1e-4) and hi == pytest.approx(0.7634, abs=1e-4)
+    lo, hi = wilson(0, 10)
+    assert lo == 0.0 and hi == pytest.approx(0.2775, abs=1e-4)
+    lo, hi = wilson(10, 10)
+    assert hi == 1.0 and lo == pytest.approx(0.7225, abs=1e-4)
+    assert ev.rate(3, 9)["small"] is True and ev.rate(3, 10)["small"] is False
+
+
+def test_percentile_nearest_rank():
+    assert percentile([4, 1, 3, 2], 50) == 2 and percentile([4, 1, 3, 2], 95) == 4 and percentile([], 50) is None
+
+
+# --------------------------------------------------------------- whole run
+
+
+@pytest.fixture
+def dataset(tmp_path):
+    specs = [spec(1), spec(2, conf=0.5), spec(3, t1={"gst": "35.00"}, expected="match"),
+             spec(4, di_extra={"VendorName": s("Wattlebird Office Supplies Pty Ltd", 0.6)})]
+    data = write_dataset(tmp_path, specs, splits={"doc_0004": "test"})
+    rc, out = collect(tmp_path, data, Clients(tmp_path, specs))
+    assert rc == 0, out
+    return tmp_path / "col", data
+
+
+def test_cap_sweep_moves_the_right_way(dataset):
+    col_path, data = dataset
+    summary, per_doc = ev.evaluate(Collection.load(col_path), data, "dev", [ev.make_policy("routed")], "0.05",
+                                   ["0.012", "0.02", "0.036", "0.046"])
+    rows = [r for r in summary["cap_sweep"] if r["policy"] == "routed"]
+    exhausted = [r["budget_exhausted"] for r in rows]
+    review = [r["human_review_rate"]["k"] for r in rows]
+    cost = [r["mean_cost_usd"] for r in rows]
+    assert exhausted == [2, 2, 0, 0]  # doc_0002 and doc_0003 need Tier 2
+    assert review == sorted(review, reverse=True) and cost == sorted(cost)
+    assert summary["documents_collected"] == 3  # doc_0004 is in test and never scored on dev
+    assert [p["doc_id"] for p in per_doc] == ["doc_0001", "doc_0002", "doc_0003"]
+    assert summary["guard"]["invariant_violations"] == 0 and summary["guard"]["documents_over_cap"] == 0
+
+
+def test_evaluate_scores_tiers_and_rescue(dataset):
+    col_path, data = dataset
+    summary, _ = ev.evaluate(Collection.load(col_path), data, "dev", [ev.make_policy(n) for n in ev.POLICIES],
+                             "0.05", ["0.02"])
+    t1 = summary["fields"]["tier1 (all documents)"]["gst"]
+    assert (t1["correct"]["k"], t1["correct"]["n"]) == (2, 3)  # doc_0003 Tier 1 read GST wrong
+    assert summary["rescue"]["all"] == {"rescue": 1, "harm": 0, "both_right": 2, "both_wrong": 0, "n": 3}
+    assert summary["rescue"]["routed_escalated"]["n"] == 2
+    assert summary["decisions"]["routed"]["agreement"]["k"] == 3
+    assert summary["decisions"]["tier1_only"]["abstentions"]["extraction"] == 1
+    md = ev.render(summary)
+    assert "Small sample" in md and "## 9. Guard checks" in md and "small n" in md
+
+
+# ------------------------------------------------------------- test discipline
+
+
+@pytest.fixture
+def final_paths(tmp_path, monkeypatch):
+    monkeypatch.setattr(ev, "FINAL_DIR", tmp_path / "results" / "test_final")
+    monkeypatch.setattr(ev, "FINAL_MARKER", tmp_path / "results" / "test_final" / ".test_evaluated.json")
+    monkeypatch.setattr(ev, "FINAL_CONFIG", tmp_path / "configs" / "final_eval.json")
+    monkeypatch.setattr(ev, "EVAL_ROOT", tmp_path / "eval")
+    return tmp_path
+
+
+def run_main(capsys, *args):
+    rc = ev.main(["--collection", "nowhere", *args])
+    return rc, capsys.readouterr().out
+
+
+def test_test_split_needs_final(final_paths, capsys):
+    rc, out = run_main(capsys, "--split", "test")
+    assert rc == 2 and "needs --final" in out
+
+
+def test_split_all_is_refused(final_paths, capsys):
+    rc, out = run_main(capsys, "--split", "all")
+    assert rc == 2 and "--split all is not allowed" in out
+
+
+def test_final_is_only_for_test(final_paths, capsys):
+    rc, out = run_main(capsys, "--split", "dev", "--final")
+    assert rc == 2 and "only for --split test" in out
+
+
+def test_final_needs_an_empty_folder(final_paths, capsys):
+    ev.FINAL_DIR.mkdir(parents=True)
+    (ev.FINAL_DIR / "old.md").write_text("x")
+    rc, out = run_main(capsys, "--split", "test", "--final")
+    assert rc == 2 and "not empty" in out
+
+
+def test_second_final_run_is_refused(final_paths, capsys):
+    ev.FINAL_MARKER.parent.mkdir(parents=True)
+    ev.FINAL_MARKER.write_text(json.dumps({"time": "2027-02-01T00:00:00", "git_commit": "abc", "config_hash": "def"}))
+    rc, out = run_main(capsys, "--split", "test", "--final")
+    assert rc == 2 and "already evaluated" in out and "second final run is not allowed" in out
+
+
+def test_final_takes_policies_from_the_config_file_only(final_paths, capsys):
+    rc, out = run_main(capsys, "--split", "test", "--final", "--policies", "routed")
+    assert rc == 2 and "--policies cannot be set" in out
+    rc, out = run_main(capsys, "--split", "test", "--final")
+    assert rc == 2 and "final_eval.json not found" in out
+
+
+def test_one_final_run_writes_the_marker_then_refuses(final_paths, dataset, capsys):
+    col_path, data = dataset  # synthetic tmp data, not the project's test split
+    ev.FINAL_CONFIG.parent.mkdir(parents=True)
+    ev.FINAL_CONFIG.write_text(json.dumps({"policies": ["routed"], "caps": ["0.02"], "cap": "0.05"}))
+    args = ["--collection", str(col_path), "--data-dir", str(data), "--split", "test", "--final"]
+    assert ev.main(args) == 0
+    marker = json.loads(ev.FINAL_MARKER.read_text())
+    assert set(marker) >= {"time", "git_commit", "config_hash"}
+    capsys.readouterr()
+    assert ev.main(args) == 2 and "already evaluated" in capsys.readouterr().out
+
+
+def test_dev_run_writes_the_three_outputs(final_paths, dataset, capsys):
+    col_path, data = dataset
+    rc = ev.main(["--collection", str(col_path), "--data-dir", str(data), "--policies", "routed,di_only",
+                  "--caps", "0.02,0.046", "--out", "unit"])
+    assert rc == 0
+    out = final_paths / "eval" / "unit"
+    assert {p.name for p in out.iterdir()} == {"summary.md", "summary.json", "per_doc.jsonl"}
+    assert len((out / "per_doc.jsonl").read_text().splitlines()) == 3
+    assert not ev.FINAL_MARKER.exists()

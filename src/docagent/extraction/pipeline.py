@@ -2,6 +2,10 @@
 
 DI -> Tier 1 -> validate -> (Tier 2 with page image -> validate) -> extracted or human_review.
 
+Every network call goes through a provider (providers.py): live, recording or
+replay. Routing variants for the evaluation are a RoutingPolicy, not a second
+copy of this code.
+
 The model never decides anything. It only normalises fields. Validation is
 code: strict parsing, required fields, then internal_checks from
 reference_rules, the same function the ground truth uses.
@@ -24,6 +28,7 @@ from docagent.extraction.llm import (
     LLMCall, LLMClient, LLMHeader, LLMHeaderWithLines, build_messages, estimate_input_tokens, render_page_image,
     request_input_hash,
 )
+from docagent.extraction.providers import LiveProvider, LLMRequest, Provider
 from docagent.hashing import sha256_hex
 from docagent.extraction.models import (
     ABORTED, EXTRACTED, HUMAN_REVIEW, CallUsage, DIExtraction, ExtractionResult, PlannedCall, RunState,
@@ -191,22 +196,98 @@ def _di_output(di: DIExtraction, entry: TraceEntry) -> dict:
     }
 
 
+# ------------------------------------------------------------------- policy
+
+EVALUATION_SECOND_READ = "evaluation_second_read"
+
+
+@dataclass(frozen=True)
+class RoutingPolicy:
+    """How a document is routed. Config, not code: every policy runs the same Extractor code.
+
+    The default is the spec section 6 behaviour (routed). The other values
+    exist for the evaluation, see docagent.replay.POLICIES.
+    """
+
+    name: str = "routed"
+    use_models: bool = True  # False: di_only, DI values go straight into the schema
+    run_tier1: bool = True  # False: tier2_only
+    escalate: bool = True  # False: tier1_only, never call Tier 2
+    # routed_fallback. INTERPRETATION: when the cap masks Tier 2 and Tier 1
+    # passed validation with low DI confidence as the only escalation reason,
+    # accept Tier 1 instead of sending the document to human review.
+    fallback_tier1_on_mask: bool = False
+    # Collection only: make the Tier 2 call even when the policy would not
+    # escalate, so it is on record for replay. The returned result stays the
+    # routed one (Tier 1 accepted).
+    always_tier2: bool = False
+    confidence_threshold: float = config.CONFIDENCE_THRESHOLD
+    critical_fields: tuple[str, ...] = config.CRITICAL_FIELDS
+
+    def critical_for(self, currency: str | None) -> tuple[str, ...]:
+        """The policy's critical fields, minus ABN and GST for non-AUD invoices (spec 6)."""
+        if currency and currency.strip().upper() != "AUD":
+            return tuple(f for f in self.critical_fields if f not in config.AUD_ONLY_CRITICAL)
+        return tuple(self.critical_fields)
+
+    def to_dict(self) -> dict:
+        return {"name": self.name, "use_models": self.use_models, "run_tier1": self.run_tier1,
+                "escalate": self.escalate, "fallback_tier1_on_mask": self.fallback_tier1_on_mask,
+                "always_tier2": self.always_tier2, "confidence_threshold": self.confidence_threshold,
+                "critical_fields": list(self.critical_fields)}
+
+
+DEFAULT_POLICY = RoutingPolicy()
+
+
+def _di_str(value) -> str | None:
+    if value is None:
+        return None
+    return value.isoformat() if hasattr(value, "isoformat") else str(value)
+
+
+def di_header(di: DIExtraction) -> LLMHeader:
+    """DI values in the LLM-facing string schema, so di_only runs the exact same validate()."""
+    f = di.fields
+    return LLMHeader(**{name: _di_str(f[name].value) if name in f else None for name in LLMHeader.model_fields})
+
+
+def _confidence_only(reasons: list[str]) -> bool:
+    return bool(reasons) and all(r.startswith("low_di_confidence:") for r in reasons)
+
+
 # --------------------------------------------------------------------- routing
 
 class Extractor:
+    """Routing for one document at a time.
+
+    Network access goes through self.provider only (docintel and llm_call).
+    Pass docintel and llm for the live provider, or provider= for a recording
+    or replay provider.
+    """
+
     def __init__(
         self,
-        docintel: DocIntel,
-        llm: LLMClient,
+        docintel: DocIntel | None,
+        llm: LLMClient | None,
         settings: Settings,
         before_call: BeforeCall | None = None,
         run: RunState | None = None,
         render_image: Callable[[bytes], str] = render_page_image,
         after_call: AfterCall | None = None,
+        *,
+        provider: Provider | None = None,
+        policy: RoutingPolicy = DEFAULT_POLICY,
     ) -> None:
+        if provider is None:
+            if docintel is None or llm is None:
+                raise ValueError("pass docintel and llm, or a provider")
+            provider = LiveProvider(docintel, llm)
+        self.provider = provider
         self.docintel = docintel
         self.llm = llm
         self.settings = settings
+        self.policy = policy
         self.before_call = before_call or allow_all
         self.after_call = after_call or ignore_usage
         self.run = run or RunState()
@@ -234,7 +315,7 @@ class Extractor:
         return None
 
     def _llm(self, kind: str, messages: list[dict], schema: type[BaseModel],
-             res: ExtractionResult, images: int = 0) -> LLMCall | ExtractionResult:
+             res: ExtractionResult, images: int = 0, reasons: list[str] | None = None) -> LLMCall | ExtractionResult:
         cs = self.settings.calls[kind]
         deployment = self.settings.deployment_for(kind)
         est = estimate_input_tokens(messages, schema)
@@ -243,8 +324,10 @@ class Extractor:
         if stop is not None:
             return stop
         input_hash = request_input_hash(messages, schema)
+        request = LLMRequest(res.doc_id, kind, deployment, messages, schema, cs.reasoning_effort,
+                             cs.max_completion_tokens, est, input_hash, list(reasons or []))
         try:
-            call = self.llm.call(deployment, messages, schema, cs.reasoning_effort, cs.max_completion_tokens)
+            call = self.provider.llm_call(kind, request)
         except Exception as e:
             # Not an API error the client could report: the request may still have been billed.
             self._after(planned, CallUsage(usage_known=False, outcome="exception", input_hash=input_hash,
@@ -270,6 +353,17 @@ class Extractor:
         res.reason_codes = []
         return res
 
+    @staticmethod
+    def _review(res: ExtractionResult, ok: bool, v: Validation, note: str) -> ExtractionResult:
+        res.status = HUMAN_REVIEW
+        res.tier_used = 0
+        if v.fields is not None:
+            res.fields = v.fields.model_dump(mode="json")  # best attempt, for the reviewer
+            res.internal_checks = [c.__dict__ for c in v.checks]
+        res.reason_codes = Extractor._failure_codes(ok, v)
+        res.escalation_reasons.append(note)
+        return res
+
     def extract(self, pdf_bytes: bytes, doc_id: str = "", *, before_call: BeforeCall | None = None,
                 after_call: AfterCall | None = None) -> ExtractionResult:
         """Run one document. before_call and after_call override the instance hooks for this call only."""
@@ -282,6 +376,7 @@ class Extractor:
 
     def _extract(self, pdf_bytes: bytes, doc_id: str) -> ExtractionResult:
         res = ExtractionResult(doc_id=doc_id)
+        p = self.policy
 
         # 1. Document Intelligence. A cached result is charged like a live one, so
         # cost and cap behaviour do not depend on what happens to be cached.
@@ -291,7 +386,7 @@ class Extractor:
             return stop
         pdf_hash = sha256_hex(pdf_bytes)
         try:
-            di, entry = self.docintel.analyze(pdf_bytes)
+            di, entry = self.provider.docintel(pdf_bytes, doc_id)
         except Exception as e:
             # The request may have been billed. Charge it before the error propagates.
             self._after(planned, CallUsage(pages=1, usage_known=False, outcome="api_error", input_hash=pdf_hash,
@@ -303,6 +398,19 @@ class Extractor:
         res.trace.append(entry)
         res.di_confidence = {k: round(f.confidence, 3) for k, f in di.fields.items()}
 
+        # di_only: no model calls. DI values go through the same validation.
+        if not p.use_models:
+            v0 = validate(di_header(di), di.line_items)
+            self._set_lowest(res, di, v0.currency or di.fields["currency"].value)
+            if v0.ok:
+                return self._accept(res, v0, tier=0)
+            return self._review(res, True, v0, f"di_only_failed:{';'.join(v0.problems())}")
+
+        # tier2_only: no Tier 1, so no earlier attempt to report, and only DI decides on lines.
+        if not p.run_tier1:
+            self._set_lowest(res, di, di.fields["currency"].value)
+            return self._tier2(res, di, pdf_bytes, reasons=[], want_lines=not di.line_items)
+
         # 2. Tier 1 always runs.
         t1 = self._llm("tier1", build_messages(di), LLMHeader, res)
         if isinstance(t1, ExtractionResult):
@@ -310,29 +418,53 @@ class Extractor:
         v1 = validate(t1.parsed if t1.ok else None, di.line_items)
 
         # 3 and 4. Decide whether to escalate.
-        currency = v1.currency or di.fields["currency"].value or "AUD"
-        lowest_field, lowest = self._lowest_critical(di, currency)
-        res.min_critical_confidence, res.lowest_critical_field = lowest, lowest_field
+        self._set_lowest(res, di, v1.currency or di.fields["currency"].value)
+        lowest, lowest_field = res.min_critical_confidence, res.lowest_critical_field
 
         reasons: list[str] = []
         if not t1.ok:
             reasons.append(f"tier1_call_failed:{t1.failure}")
         else:
             reasons += v1.problems()
-        if lowest < config.CONFIDENCE_THRESHOLD:
+        if lowest < p.confidence_threshold:
             reasons.append(f"low_di_confidence:{lowest_field}={lowest:.2f}")
+
+        if not p.escalate:  # tier1_only: low confidence alone is accepted, failures go to a person
+            if t1.ok and v1.ok:
+                return self._accept(res, v1, tier=1)
+            res.escalation_reasons = reasons
+            return self._review(res, t1.ok, v1, "tier1_only:no_escalation")
+
+        want_lines = 4 in v1.failed_checks or "line_items" in v1.missing or not di.line_items
         if not reasons:
+            if p.always_tier2:
+                # Collection: a second read through the unchanged prompt builder. Tier 1 is still accepted.
+                kind = "tier2_lines" if want_lines else "tier2"
+                messages = build_messages(di, escalation_reasons=[EVALUATION_SECOND_READ],
+                                          image_data_url=self.render_image(pdf_bytes), want_lines=want_lines)
+                t2 = self._llm(kind, messages, LLMHeaderWithLines if want_lines else LLMHeader, res, images=1,
+                               reasons=[EVALUATION_SECOND_READ])
+                if isinstance(t2, ExtractionResult):
+                    return t2  # the collection's run-level ceiling stopped the call
             return self._accept(res, v1, tier=1)
         res.escalation_reasons = reasons
 
-        # 5. Tier 2 with the page image. Ask for lines only when check 4 failed or DI found none.
-        want_lines = 4 in v1.failed_checks or "line_items" in v1.missing or not di.line_items
+        # 5. Tier 2 with the page image.
+        fallback = v1 if (p.fallback_tier1_on_mask and t1.ok and v1.ok and _confidence_only(reasons)) else None
+        return self._tier2(res, di, pdf_bytes, reasons, want_lines, fallback=fallback)
+
+    def _tier2(self, res: ExtractionResult, di: DIExtraction, pdf_bytes: bytes, reasons: list[str],
+               want_lines: bool, fallback: Validation | None = None) -> ExtractionResult:
+        """Tier 2 with the page image. Ask for lines only when check 4 failed or DI found none."""
         kind = "tier2_lines" if want_lines else "tier2"
         schema = LLMHeaderWithLines if want_lines else LLMHeader
-        messages = build_messages(di, escalation_reasons=reasons, image_data_url=self.render_image(pdf_bytes),
+        messages = build_messages(di, escalation_reasons=reasons or None, image_data_url=self.render_image(pdf_bytes),
                                   want_lines=want_lines)
-        t2 = self._llm(kind, messages, schema, res, images=1)
+        t2 = self._llm(kind, messages, schema, res, images=1, reasons=reasons)
         if isinstance(t2, ExtractionResult):
+            if fallback is not None and t2.reason_codes == ["budget_exhausted"]:
+                res.escalation_reasons.append("tier2_masked:accepted_tier1")
+                return self._accept(res, fallback, tier=1)
             return t2
         # 7. Tier 2 replaces Tier 1, no merge.
         v2 = validate(t2.parsed if t2.ok else None, None if want_lines else di.line_items)
@@ -340,21 +472,18 @@ class Extractor:
         # 6. Accept if Tier 2 validates, even when DI confidence was low.
         if t2.ok and v2.ok:
             return self._accept(res, v2, tier=2)
+        return self._review(res, t2.ok, v2, f"tier2_failed:{';'.join(v2.problems()) if t2.ok else t2.failure}")
 
-        res.status = HUMAN_REVIEW
-        res.tier_used = 0
-        if v2.fields is not None:
-            res.fields = v2.fields.model_dump(mode="json")  # best attempt, for the reviewer
-            res.internal_checks = [c.__dict__ for c in v2.checks]
-        res.reason_codes = self._failure_codes(t2, v2)
-        res.escalation_reasons.append(f"tier2_failed:{';'.join(v2.problems()) if t2.ok else t2.failure}")
-        return res
+    def _set_lowest(self, res: ExtractionResult, di: DIExtraction, currency: str | None) -> None:
+        cur = currency or "AUD"
+        res.lowest_critical_field, res.min_critical_confidence = self._lowest_critical(
+            di, cur, self.policy.critical_for(cur))
 
     @staticmethod
-    def _failure_codes(call: LLMCall, v: Validation) -> list[str]:
+    def _failure_codes(ok: bool, v: Validation) -> list[str]:
         codes = set()
-        if not call.ok or v.parse_errors:
-            # INTERPRETATION: no usable or parseable Tier 2 output means the read
+        if not ok or v.parse_errors:
+            # INTERPRETATION: no usable or parseable model output means the read
             # itself is not trustworthy, which is low_confidence in spec 7.
             codes.add("low_confidence")
         if v.missing:
@@ -364,9 +493,12 @@ class Extractor:
         return sorted(codes)
 
     @staticmethod
-    def _lowest_critical(di: DIExtraction, currency: str) -> tuple[str, float]:
+    def _lowest_critical(di: DIExtraction, currency: str,
+                         fields: tuple[str, ...] | None = None) -> tuple[str, float]:
         """Lowest DI confidence across critical fields. A field DI did not return counts as 0.0."""
-        scores = [(di.fields[f].confidence if di.fields[f].value is not None else 0.0, f)
-                  for f in critical_fields(currency)]
+        names = fields if fields is not None else critical_fields(currency)
+        scores = [(di.fields[f].confidence if di.fields[f].value is not None else 0.0, f) for f in names]
+        if not scores:
+            return "", 1.0
         conf, name = min(scores)
         return name, conf

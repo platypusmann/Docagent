@@ -43,8 +43,8 @@ flowchart TD
 - [x] Ledger matcher (built, tested for exact agreement with the reference rules)
 - [x] Cost cap (per-document guard built and tested)
 - [x] Audit log (hash-chained, with anchors and a verifier, see docs/audit-log.md)
-- [ ] Human review queue
-- [ ] Eval harness
+- [x] Human review queue (append-only queue cross-checked against the audit log, see docs/review-queue.md)
+- [x] Eval harness (collect once, replay offline, see docs/evaluation.md. Smoke tested on 3 dev documents, full collection pending)
 - [ ] Client brief
 
 ## How to run

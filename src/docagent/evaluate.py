@@ -1,0 +1,742 @@
+"""End-to-end evaluation over a collection, by offline replay (spec section 9, mode 2).
+
+    python -m docagent.evaluate --collection data/cache/collections/main --data-dir data/synthetic --split dev
+
+Every policy and cap is a replay of the same recorded outputs, so it is free
+and deterministic. Writes summary.md, summary.json and per_doc.jsonl to
+data/cache/eval/<name>/.
+
+Test split discipline: --split test needs --final, a new empty output folder
+and no earlier final run (results/test_final/.test_evaluated.json). Policies
+and caps for the final run come from configs/final_eval.json, not the command
+line. --split all is refused.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+import statistics
+import sys
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Iterable
+
+from docagent.extraction import config
+from docagent.extraction.pipeline import di_header, parse_date, parse_money
+from docagent.extraction.providers import di_from_record
+from docagent.hashing import hash_obj, sha256_hex
+from docagent.reference_rules import HUMAN_REVIEW, MATCH, MISMATCH, REASON_CODES, RUNTIME_ONLY_CODES, \
+    normalise_invoice_number
+from docagent.replay import POLICIES, Collection, ReplayRun, make_policy, run_replay
+from docagent.runner import _git_state
+
+HEADER_FIELDS = ("vendor_name", "abn", "invoice_number", "invoice_date", "due_date", "currency",
+                 "subtotal", "gst", "total", "po_number")
+MONEY = {"subtotal", "gst", "total"}
+DATES = {"invoice_date", "due_date"}
+DECISIONS = (MATCH, MISMATCH, HUMAN_REVIEW)
+CONF_BINS = ((0.0, 0.70, "under 0.70"), (0.70, 0.80, "0.70 to 0.80"), (0.80, 0.90, "0.80 to 0.90"),
+             (0.90, 0.95, "0.90 to 0.95"), (0.95, 1.01, "0.95 and above"))
+SMALL = 10
+EVAL_ROOT = Path("data/cache/eval")
+FINAL_DIR = Path("results/test_final")
+FINAL_MARKER = FINAL_DIR / ".test_evaluated.json"
+FINAL_CONFIG = Path("configs/final_eval.json")
+
+
+class Invalid:
+    """A value that was present but could not be parsed. Never equal to anything."""
+
+    def __eq__(self, other: object) -> bool:
+        return False
+
+    def __hash__(self) -> int:
+        return 0
+
+    def __repr__(self) -> str:
+        return "INVALID"
+
+
+INVALID = Invalid()
+
+
+# ------------------------------------------------------------------ scoring rules
+
+def norm_value(name: str, value: Any) -> Any:
+    """INTERPRETATION, comparison rules: vendor case-insensitive with punctuation and whitespace removed,
+    invoice number and PO with the matcher's normalisation, ABN as digits, money as Decimal, dates as dates."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    try:
+        if name == "vendor_name":
+            return re.sub(r"[\W_]+", "", str(value).lower()) or None
+        if name in ("invoice_number", "po_number"):
+            return normalise_invoice_number(str(value))
+        if name == "abn":
+            return re.sub(r"\D", "", str(value)) or None
+        if name == "currency":
+            return str(value).strip().upper()
+        if name in MONEY:
+            return value if isinstance(value, Decimal) else parse_money(str(value))
+        if name in DATES:
+            return value if isinstance(value, date) else parse_date(str(value))
+    except (ValueError, ArithmeticError):
+        return INVALID
+    return value
+
+
+def norm_fields(d: dict | None) -> dict[str, Any]:
+    """Header fields normalised for scoring. A missing GST on a non-AUD invoice is 0, as validate() does."""
+    d = d or {}
+    out = {f: norm_value(f, d.get(f)) for f in HEADER_FIELDS}
+    cur = out["currency"]
+    if out["gst"] is None and isinstance(cur, str) and cur != "AUD":
+        out["gst"] = Decimal("0")
+    return out
+
+
+def line_amounts(lines: Iterable[dict] | None) -> list[Decimal | Invalid]:
+    out: list[Decimal | Invalid] = []
+    for li in lines or []:
+        v = li.get("amount") if isinstance(li, dict) else getattr(li, "amount", None)
+        out.append(norm_value("total", v) if v is not None else INVALID)
+    return out
+
+
+def score_value(expected: Any, got: Any) -> tuple[int, int, int, int]:
+    """(tp, fp, fn, tn). A wrong non-null value is both a false positive and a false negative."""
+    if expected is None and got is None:
+        return 0, 0, 0, 1
+    if expected is None:
+        return 0, 1, 0, 0
+    if got is None:
+        return 0, 0, 1, 0
+    if got == expected:
+        return 1, 0, 0, 0
+    return 0, 1, 1, 0
+
+
+def field_correct(expected: Any, got: Any) -> bool:
+    tp, _, _, tn = score_value(expected, got)
+    return bool(tp or tn)
+
+
+def wilson(k: int, n: int, z: float = 1.959964) -> tuple[float, float] | None:
+    """95 percent Wilson score interval for k successes in n trials."""
+    if n <= 0:
+        return None
+    p = k / n
+    denom = 1 + z * z / n
+    centre = (p + z * z / (2 * n)) / denom
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / denom
+    return (0.0 if k == 0 else max(0.0, centre - half)), (1.0 if k == n else min(1.0, centre + half))
+
+
+def rate(k: int, n: int) -> dict:
+    return {"k": k, "n": n, "rate": (k / n) if n else None, "ci95": wilson(k, n), "small": n < SMALL}
+
+
+def fmt_rate(r: dict) -> str:
+    if not r["n"]:
+        return "n/a (0)"
+    lo, hi = r["ci95"]
+    return f"{r['rate']:.3f} [{lo:.2f}, {hi:.2f}] {r['k']}/{r['n']}" + (" small n" if r["small"] else "")
+
+
+def field_metrics(pairs: list[tuple[dict, dict]]) -> dict:
+    """pairs of (expected normalised, got normalised). Per field and overall correct rate, precision, recall."""
+    counts: dict[str, Counter] = {f: Counter() for f in HEADER_FIELDS}
+    for exp, got in pairs:
+        for f in HEADER_FIELDS:
+            tp, fp, fn, tn = score_value(exp[f], got[f])
+            counts[f].update(tp=tp, fp=fp, fn=fn, tn=tn, n=1, correct=tp + tn)
+    out = {}
+    total = Counter()
+    for f, c in counts.items():
+        total.update(c)
+        out[f] = _prf(c)
+    out["overall"] = _prf(total)
+    return out
+
+
+def _prf(c: Counter) -> dict:
+    return {"tp": c["tp"], "fp": c["fp"], "fn": c["fn"], "tn": c["tn"], "correct": rate(c["correct"], c["n"]),
+            "precision": rate(c["tp"], c["tp"] + c["fp"]), "recall": rate(c["tp"], c["tp"] + c["fn"])}
+
+
+def line_metrics(pairs: list[tuple[list, list]]) -> dict:
+    """Line count accuracy, and precision and recall over line amounts as a multiset."""
+    count_ok = tp = n_got = n_exp = 0
+    for exp, got in pairs:
+        count_ok += len(exp) == len(got)
+        e = Counter(x for x in exp if not isinstance(x, Invalid))
+        g = Counter(x for x in got if not isinstance(x, Invalid))
+        tp += sum((e & g).values())
+        n_got += len(got)
+        n_exp += len(exp)
+    return {"count_accuracy": rate(count_ok, len(pairs)), "amount_precision": rate(tp, n_got),
+            "amount_recall": rate(tp, n_exp)}
+
+
+def rescue_counts(pairs: list[tuple[bool, bool]]) -> dict:
+    """pairs of (tier1 right, tier2 right) per document."""
+    c = Counter()
+    for t1, t2 in pairs:
+        c["rescue" if (not t1 and t2) else "harm" if (t1 and not t2) else "both_right" if t1 else "both_wrong"] += 1
+    return {k: c[k] for k in ("rescue", "harm", "both_right", "both_wrong")} | {"n": len(pairs)}
+
+
+@dataclass
+class DecisionRow:
+    expected: str
+    expected_codes: list[str]
+    got: str | None
+    codes: list[str]
+    abstain: str | None  # None, extraction or budget
+
+
+def abstain_cause(source: str, decision: str | None, codes: list[str]) -> str | None:
+    """An abstention is a human_review decided during extraction (the matcher never ran)."""
+    if decision is None:
+        return "extraction"
+    if decision == HUMAN_REVIEW and source == "extraction":
+        return "budget" if "budget_exhausted" in codes else "extraction"
+    return None
+
+
+def f1(pairs: list[tuple[bool, bool]]) -> dict:
+    """Same definition as scripts/eval_matcher.py."""
+    tp = sum(e and p for e, p in pairs)
+    fp = sum(p and not e for e, p in pairs)
+    fn = sum(e and not p for e, p in pairs)
+    precision = tp / (tp + fp) if tp + fp else 0.0
+    recall = tp / (tp + fn) if tp + fn else 0.0
+    score = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    return {"precision": precision, "recall": recall, "f1": score, "tp": tp, "fp": fp, "fn": fn}
+
+
+def decision_metrics(rows: list[DecisionRow]) -> dict:
+    n = len(rows)
+    cm = {e: {g: 0 for g in (*DECISIONS, "none")} for e in DECISIONS}
+    for r in rows:
+        cm[r.expected][r.got or "none"] += 1
+    non_abstained = [r for r in rows if r.abstain is None]
+    false_reviews = [r for r in rows if r.expected == MATCH and r.got == HUMAN_REVIEW]
+    return {
+        "n": n,
+        "confusion": cm,
+        "unsafe_passes": sum(r.expected in (MISMATCH, HUMAN_REVIEW) and r.got == MATCH for r in rows),
+        "false_flags": sum(r.expected == MATCH and r.got == MISMATCH for r in rows),
+        "false_reviews": len(false_reviews),
+        "false_reviews_abstained": sum(r.abstain is not None for r in false_reviews),
+        "abstentions": {"extraction": sum(r.abstain == "extraction" for r in rows),
+                        "budget_exhausted": sum(r.abstain == "budget" for r in rows)},
+        "agreement": rate(sum(r.got == r.expected for r in rows), n),
+        "accuracy_non_abstained": rate(sum(r.got == r.expected for r in non_abstained), len(non_abstained)),
+        "human_review_rate": rate(sum(r.got == HUMAN_REVIEW for r in rows), n),
+        "f1_mismatch_positive": f1([(r.expected == MISMATCH, r.got == MISMATCH) for r in rows]),
+        "f1_not_match_positive": f1([(r.expected != MATCH, r.got != MATCH) for r in rows]),
+    }
+
+
+def reason_code_metrics(rows: list[DecisionRow]) -> dict:
+    """Per code: expected, detected, missed, abstained (own column, not a miss), false positives."""
+    out = {}
+    for code in REASON_CODES:
+        c = Counter()
+        for r in rows:
+            exp, got = code in r.expected_codes, code in r.codes
+            if exp:
+                c["expected"] += 1
+                if got:
+                    c["detected"] += 1
+                elif r.abstain:
+                    c["abstained"] += 1
+                else:
+                    c["missed"] += 1
+            elif got:
+                c["false_positive"] += 1
+        judged = c["detected"] + c["missed"]
+        out[code] = {k: c[k] for k in ("expected", "detected", "missed", "abstained", "false_positive")}
+        out[code]["detection"] = rate(c["detected"], judged)
+        out[code]["runtime_only"] = code in RUNTIME_ONLY_CODES
+    return out
+
+
+def percentile(xs: list[float], q: float) -> float | None:
+    """Nearest-rank percentile."""
+    if not xs:
+        return None
+    s = sorted(xs)
+    return s[max(0, math.ceil(q / 100 * len(s)) - 1)]
+
+
+# ------------------------------------------------------------- per document
+
+def _call(rec: dict, kinds: tuple[str, ...]) -> dict | None:
+    found = [c for c in rec["calls"] if c["kind"] in kinds]
+    return found[-1] if found else None
+
+
+def planted_type(planted: str) -> str:
+    return re.sub(r"_\d+$", "", planted)
+
+
+def slices_of(gt: dict) -> dict:
+    return {"degraded": "degraded scan" if gt["degraded"] else "clean",
+            "currency": "AUD" if gt["expected_fields"]["currency"] == "AUD" else "foreign",
+            "template": f"template {gt['template']}", "planted": planted_type(gt["planted"])}
+
+
+def base_doc(gt: dict, rec: dict) -> dict:
+    """Policy-independent scoring of DI, Tier 1 and Tier 2 on one document."""
+    exp = norm_fields(gt["expected_fields"])
+    exp_lines = line_amounts(gt["expected_fields"]["line_items"])
+    di, _ = di_from_record(rec["di"])
+    di_lines = line_amounts([li.model_dump() for li in di.line_items])
+    t1 = _call(rec, ("tier1",))
+    t2 = _call(rec, ("tier2", "tier2_lines"))
+    t1_parsed = t1["parsed"] if t1 and t1["ok"] else None
+    t2_parsed = t2["parsed"] if t2 and t2["ok"] else None
+    got = {"di": norm_fields(di_header(di).model_dump()), "tier1": norm_fields(t1_parsed),
+           "tier2": norm_fields(t2_parsed)}
+    lines = {"di": di_lines, "tier1": di_lines,
+             "tier2": line_amounts(t2_parsed["line_items"]) if t2_parsed and "line_items" in t2_parsed else di_lines}
+    correct = {src: {f: field_correct(exp[f], v[f]) for f in HEADER_FIELDS} for src, v in got.items()}
+    conf = {f: (di.fields[f].confidence if di.fields[f].value is not None else 0.0) for f in config.CRITICAL_FIELDS}
+    return {"exp": exp, "exp_lines": exp_lines, "got": got, "lines": lines, "correct": correct,
+            "right": {src: all(c.values()) for src, c in correct.items()}, "di_conf": conf,
+            "lowest": rec.get("lowest_critical", {}).get("confidence"),
+            "default_escalates": rec.get("default_escalates"), "has_both": t1 is not None and t2 is not None}
+
+
+def policy_doc(rd) -> dict:
+    """What one replayed document produced under a policy."""
+    d, ex = rd.decision, rd.extraction
+    b = d.budget
+    di_cost = sum((Decimal(e["actual"]) for e in b["ledger"] if e["kind"] == "docintel" and e["actual"] is not None),
+                  Decimal(0))
+    model_steps = [t for t in d.extraction_trace if t["step"] != "docintel" and t["outcome"] != "blocked"]
+    accepted = ex.fields if ex is not None and ex.status == "extracted" else None
+    return {
+        "decision": d.decision, "codes": d.reason_codes, "source": d.source, "tier_used": d.tier_used,
+        "abstain": abstain_cause(d.source, d.decision, d.reason_codes),
+        "spent": Decimal(b["spent"]), "spent_no_di": Decimal(b["spent"]) - di_cost,
+        "tokens": sum(t["actual_input_tokens"] + t["output_tokens"] for t in model_steps),
+        "latency": sum(t["latency_s"] for t in d.extraction_trace if t["outcome"] != "blocked"),
+        "masked": b["masked_actions"], "over_cap": b["over_cap"],
+        "invariant_violations": sum(e["invariant_violated"] for e in b["ledger"]),
+        "accepted": norm_fields(accepted) if accepted else norm_fields(None),
+        "accepted_lines": line_amounts(accepted["line_items"]) if accepted else [],
+        "approx_calls": sum(not f["exact"] for f in rd.fidelity), "calls": len(rd.fidelity),
+        "ratios": [(t["step"], t["actual_input_tokens"] / t["est_input_tokens"]) for t in model_steps
+                   if t["est_input_tokens"] and t["actual_input_tokens"]],
+    }
+
+
+def _rows(gts: dict, pdocs: dict) -> list[DecisionRow]:
+    return [DecisionRow(gts[i]["expected_decision"], gts[i]["expected_reason_codes"], p["decision"], p["codes"],
+                        p["abstain"]) for i, p in pdocs.items()]
+
+
+def _mean(xs: list) -> float | None:
+    return float(statistics.fmean(xs)) if xs else None
+
+
+# --------------------------------------------------------------------- run
+
+def evaluate(collection: Collection, data_dir: Path, split: str, policies: list, cap: str,
+             caps: list[str]) -> tuple[dict, list[dict]]:
+    data_dir = Path(data_dir)
+    gt_all = [json.loads(x) for x in (data_dir / "ground_truth.jsonl").read_text(encoding="utf-8").splitlines()]
+    in_split = {r["doc_id"]: r for r in sorted(gt_all, key=lambda r: r["doc_id"]) if r["split"] == split}
+    gts = {i: r for i, r in in_split.items() if i in collection.records}
+    base = {i: base_doc(gts[i], collection.records[i]) for i in gts}
+
+    runs: dict[tuple[str, str, bool], ReplayRun] = {}
+
+    def replay(policy, c: str, enforce: bool = True) -> ReplayRun:
+        key = (policy.name, c, enforce)
+        if key not in runs:
+            runs[key] = run_replay(collection, data_dir, split, policy, c, enforce=enforce, doc_ids=list(gts))
+        return runs[key]
+
+    main = {p.name: replay(p, cap) for p in policies}
+    for c in caps:
+        for p in policies:
+            replay(p, c)
+    routed = next((p for p in policies if p.name == "routed"), POLICIES["routed"])
+    for c in caps:
+        replay(routed, c, enforce=False)
+    pdocs = {k: {rd.doc_id: policy_doc(rd) for rd in run.docs} for k, run in runs.items()}
+
+    s: dict[str, Any] = {
+        "collection": collection.collection_id, "collection_git": collection.manifest.get("git", {}).get("commit"),
+        "split": split, "documents_in_split": len(in_split), "documents_collected": len(gts),
+        "missing": [i for i in in_split if i not in gts], "cap": cap, "caps": caps,
+        "policies": [p.to_dict() for p in policies],
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+    # 1. Field level.
+    fields = {}
+    for src in ("tier1", "tier2", "di"):
+        fields[f"{src} (all documents)"] = {
+            **field_metrics([(b["exp"], b["got"][src]) for b in base.values()]),
+            "lines": line_metrics([(b["exp_lines"], b["lines"][src]) for b in base.values()])}
+    for p in policies:
+        pd = pdocs[(p.name, cap, True)]
+        fields[f"policy {p.name} (accepted output)"] = {
+            **field_metrics([(base[i]["exp"], pd[i]["accepted"]) for i in base]),
+            "lines": line_metrics([(base[i]["exp_lines"], pd[i]["accepted_lines"]) for i in base])}
+    s["fields"] = fields
+
+    # 2. Tier 2 rescue.
+    both = [b for b in base.values() if b["has_both"]]
+    esc = [b for b in both if b["default_escalates"]]
+    thr = config.CONFIDENCE_THRESHOLD
+    high = [b for b in both if not b["right"]["tier1"] and b["lowest"] is not None and b["lowest"] >= thr]
+    s["rescue"] = {
+        "all": rescue_counts([(b["right"]["tier1"], b["right"]["tier2"]) for b in both]),
+        "routed_escalated": rescue_counts([(b["right"]["tier1"], b["right"]["tier2"]) for b in esc]),
+        "tier1_wrong_with_high_di_confidence": len(high),
+        "tier1_wrong_not_escalated": sum(not b["default_escalates"] for b in both if not b["right"]["tier1"]),
+        "tier1_field_errors_high_confidence": sum(
+            not ok for b in both if b["lowest"] is not None and b["lowest"] >= thr
+            for ok in b["correct"]["tier1"].values()),
+        "definition": "a tier is right on a document when all 10 header fields are correct",
+    }
+
+    # 3 to 5. Decisions, reason codes, cost and speed, fidelity, per policy at the main cap.
+    s["decisions"], s["reason_codes"], s["cost"], s["fidelity"] = {}, {}, {}, {}
+    for p in policies:
+        pd = pdocs[(p.name, cap, True)]
+        rows = _rows(gts, pd)
+        s["decisions"][p.name] = decision_metrics(rows)
+        s["reason_codes"][p.name] = reason_code_metrics(rows)
+        lat = [x["latency"] for x in pd.values()]
+        s["cost"][p.name] = {
+            "mean_cost_usd": _mean([float(x["spent"]) for x in pd.values()]),
+            "mean_cost_no_di_usd": _mean([float(x["spent_no_di"]) for x in pd.values()]),
+            "mean_tokens": _mean([x["tokens"] for x in pd.values()]),
+            "latency_p50_s": percentile(lat, 50), "latency_p95_s": percentile(lat, 95)}
+        run = main[p.name]
+        s["fidelity"][p.name] = {"calls": run.calls, "approx_calls": run.approx_calls}
+
+    # 6. DI confidence calibration.
+    calib = {}
+    for f in config.CRITICAL_FIELDS:
+        bins = {}
+        for lo, hi, label in CONF_BINS:
+            inb = [b for b in base.values() if lo <= b["di_conf"][f] < hi]
+            bins[label] = {"n": len(inb), "di_correct": rate(sum(b["correct"]["di"][f] for b in inb), len(inb)),
+                           "tier1_correct": rate(sum(b["correct"]["tier1"][f] for b in inb), len(inb))}
+        calib[f] = bins
+    s["calibration"] = calib
+
+    # 7. Slices, routed policy at the main cap.
+    rp = pdocs.get(("routed", cap, True))
+    slices: dict[str, dict] = {}
+    if rp is not None:
+        groups: dict[tuple[str, str], list[str]] = defaultdict(list)
+        for i in base:
+            for dim, val in slices_of(gts[i]).items():
+                groups[(dim, val)].append(i)
+        for (dim, val), ids in sorted(groups.items()):
+            slices.setdefault(dim, {})[val] = {
+                "n": len(ids), "small": len(ids) < SMALL,
+                "tier1_all_fields_right": rate(sum(base[i]["right"]["tier1"] for i in ids), len(ids)),
+                "routed_decision_agreement": rate(sum(rp[i]["decision"] == gts[i]["expected_decision"] for i in ids),
+                                                  len(ids)),
+                "human_review_rate": rate(sum(rp[i]["decision"] == HUMAN_REVIEW for i in ids), len(ids)),
+                "unsafe_passes": sum(gts[i]["expected_decision"] != MATCH and rp[i]["decision"] == MATCH
+                                     for i in ids)}
+    s["slices"] = slices
+
+    # 8. Cap sweep.
+    sweep = []
+    for c in caps:
+        for p in policies:
+            pd = pdocs[(p.name, c, True)]
+            m = decision_metrics(_rows(gts, pd))
+            sweep.append({"cap": c, "policy": p.name, "human_review_rate": m["human_review_rate"],
+                          "budget_exhausted": m["abstentions"]["budget_exhausted"],
+                          "unsafe_passes": m["unsafe_passes"], "accuracy_non_abstained": m["accuracy_non_abstained"],
+                          "mean_cost_usd": _mean([float(x["spent"]) for x in pd.values()])})
+    s["cap_sweep"] = sweep
+
+    # 9. Guard checks over every enforced replay, and the blind (guard off) overspend.
+    ratios: dict[str, list[float]] = defaultdict(list)
+    violations = over = 0
+    for (name, c, enforce), pd in pdocs.items():
+        if not enforce:
+            continue
+        for x in pd.values():
+            for kind, r in x["ratios"]:
+                ratios[kind].append(r)
+            violations += x["invariant_violations"]
+            over += x["over_cap"]
+    s["guard"] = {
+        "actual_over_estimated_input": {k: {"calls": len(v), "min": min(v), "mean": statistics.fmean(v),
+                                            "max": max(v)} for k, v in sorted(ratios.items())},
+        "invariant_violations": violations, "documents_over_cap": over,
+        "blind_over_cap": {c: sum(x["over_cap"] for x in pdocs[(routed.name, c, False)].values()) for c in caps},
+    }
+
+    keep = ("decision", "codes", "source", "tier_used", "abstain", "spent", "spent_no_di", "tokens", "latency",
+            "masked", "over_cap", "approx_calls", "calls")
+    per_doc = []
+    for i, b in base.items():
+        per_doc.append({
+            "doc_id": i, "split": split, **slices_of(gts[i]),
+            "expected_decision": gts[i]["expected_decision"], "expected_reason_codes": gts[i]["expected_reason_codes"],
+            "default_escalates": b["default_escalates"], "lowest_critical_confidence": b["lowest"],
+            "correct": b["correct"], "right": b["right"],
+            "policies": {f"{n}@{c}" + ("" if e else "@blind"): {k: pd[i][k] for k in keep}
+                         for (n, c, e), pd in pdocs.items()},
+        })
+    return s, per_doc
+
+
+# ------------------------------------------------------------------ report
+
+def _j(obj: Any) -> Any:
+    if isinstance(obj, Decimal):
+        return str(obj)
+    if isinstance(obj, Invalid):
+        return "INVALID"
+    if isinstance(obj, (date, datetime)):
+        return obj.isoformat()
+    if isinstance(obj, dict):
+        return {str(k): _j(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_j(v) for v in obj]
+    return obj
+
+
+def _num(x: float | None, nd: int = 4) -> str:
+    return "n/a" if x is None else f"{x:.{nd}f}"
+
+
+def render(s: dict) -> str:
+    out: list[str] = []
+    add = out.append
+    add(f"# Evaluation: collection {s['collection']}, split {s['split']}")
+    add("")
+    add(f"Documents: {s['documents_collected']} collected of {s['documents_in_split']} in the split. "
+        f"Main cap {s['cap']} USD. Cap sweep {', '.join(s['caps'])}. Collection commit "
+        f"{(s['collection_git'] or 'unknown')[:12]}.")
+    if s["missing"]:
+        add(f"Partial collection: {len(s['missing'])} split documents are not collected. Duplicate checks only see "
+            f"collected documents, so decisions can differ from a full run.")
+    if s["documents_collected"] < SMALL:
+        add(f"Small sample: fewer than {SMALL} documents. Every rate below is too uncertain to read as a result.")
+    add("Rates show value [95 percent Wilson interval] k/n, marked small n when n is under 10.")
+    add("")
+    add("## 1. Field accuracy")
+    for src, m in s["fields"].items():
+        add(f"### {src}")
+        add("| field | correct | precision | recall |")
+        add("|---|---|---|---|")
+        for f in (*HEADER_FIELDS, "overall"):
+            add(f"| {f} | {fmt_rate(m[f]['correct'])} | {fmt_rate(m[f]['precision'])} | {fmt_rate(m[f]['recall'])} |")
+        ln = m["lines"]
+        add(f"| line count | {fmt_rate(ln['count_accuracy'])} | amounts {fmt_rate(ln['amount_precision'])} | "
+            f"amounts {fmt_rate(ln['amount_recall'])} |")
+        add("")
+    r = s["rescue"]
+    add("## 2. Tier 2 rescue")
+    add(f"Definition: {r['definition']}.")
+    add("")
+    add("| documents | rescue | harm | both right | both wrong | n |")
+    add("|---|---|---|---|---|---|")
+    for k, label in (("all", "all with both tiers"), ("routed_escalated", "default config escalated")):
+        c = r[k]
+        add(f"| {label} | {c['rescue']} | {c['harm']} | {c['both_right']} | {c['both_wrong']} | {c['n']} |")
+    add("")
+    add(f"Tier 1 wrong with lowest critical DI confidence at or above {config.CONFIDENCE_THRESHOLD}: "
+        f"{r['tier1_wrong_with_high_di_confidence']} documents, {r['tier1_field_errors_high_confidence']} field "
+        f"errors. Tier 1 wrong and not escalated by the default config (errors the router misses): "
+        f"{r['tier1_wrong_not_escalated']}.")
+    add("")
+    add(f"## 3. Decisions at cap {s['cap']}")
+    add("| policy | agreement | accuracy non-abstained | human review rate | unsafe passes | false flags | "
+        "false reviews (abstained) | abstained extraction | abstained budget | F1 mismatch | F1 not match |")
+    add("|---|---|---|---|---|---|---|---|---|---|---|")
+    for name, m in s["decisions"].items():
+        add(f"| {name} | {fmt_rate(m['agreement'])} | {fmt_rate(m['accuracy_non_abstained'])} | "
+            f"{fmt_rate(m['human_review_rate'])} | {m['unsafe_passes']} | {m['false_flags']} | "
+            f"{m['false_reviews']} ({m['false_reviews_abstained']}) | {m['abstentions']['extraction']} | "
+            f"{m['abstentions']['budget_exhausted']} | {m['f1_mismatch_positive']['f1']:.3f} | "
+            f"{m['f1_not_match_positive']['f1']:.3f} |")
+    add("")
+    for name, m in s["decisions"].items():
+        add(f"- Confusion {name}, rows expected, columns got: " + "; ".join(
+            f"{e}: " + ", ".join(f"{g} {n}" for g, n in row.items()) for e, row in m["confusion"].items()))
+    add("")
+    name = "routed" if "routed" in s["reason_codes"] else next(iter(s["reason_codes"]))
+    add(f"## 4. Reason codes, {name} at cap {s['cap']}")
+    add("| code | expected | detected | missed | abstained | false positive | detection |")
+    add("|---|---|---|---|---|---|---|")
+    for code, c in s["reason_codes"][name].items():
+        if c["expected"] or c["false_positive"] or c["runtime_only"]:
+            add(f"| {code}{' (runtime only)' if c['runtime_only'] else ''} | {c['expected']} | {c['detected']} | "
+                f"{c['missed']} | {c['abstained']} | {c['false_positive']} | {fmt_rate(c['detection'])} |")
+    add("")
+    add("Abstained means the document went to human review before the matcher ran. It is not counted as a miss. "
+        "Every policy is in summary.json.")
+    add("")
+    add(f"## 5. Cost and speed at cap {s['cap']}")
+    add("| policy | mean cost USD | without DI page | mean tokens | latency p50 s | latency p95 s | approx replay calls |")
+    add("|---|---|---|---|---|---|---|")
+    for name, c in s["cost"].items():
+        fid = s["fidelity"][name]
+        add(f"| {name} | {_num(c['mean_cost_usd'], 6)} | {_num(c['mean_cost_no_di_usd'], 6)} | "
+            f"{_num(c['mean_tokens'], 0)} | {_num(c['latency_p50_s'], 1)} | {_num(c['latency_p95_s'], 1)} | "
+            f"{fid['approx_calls']} of {fid['calls']} |")
+    add("")
+    add("Latency sums the recorded call latencies along each document's path. Cached DI results count near 0 s.")
+    add("")
+    add("## 6. DI confidence calibration")
+    add("| field | bin | n | DI value correct | Tier 1 correct |")
+    add("|---|---|---|---|---|")
+    for f, bins in s["calibration"].items():
+        for label, b in bins.items():
+            if b["n"]:
+                add(f"| {f} | {label} | {b['n']} | {fmt_rate(b['di_correct'])} | {fmt_rate(b['tier1_correct'])} |")
+    add("")
+    add(f"## 7. Slices, routed at cap {s['cap']}")
+    add("| slice | value | n | Tier 1 all fields right | routed agreement | human review rate | unsafe passes |")
+    add("|---|---|---|---|---|---|---|")
+    for dim, vals in s["slices"].items():
+        for val, m in vals.items():
+            add(f"| {dim} | {val} | {m['n']}{' (under 10)' if m['small'] else ''} | "
+                f"{fmt_rate(m['tier1_all_fields_right'])} | {fmt_rate(m['routed_decision_agreement'])} | "
+                f"{fmt_rate(m['human_review_rate'])} | {m['unsafe_passes']} |")
+    add("")
+    add("## 8. Cap sweep")
+    add("| cap | policy | human review rate | budget_exhausted | unsafe passes | accuracy non-abstained | mean cost USD |")
+    add("|---|---|---|---|---|---|---|")
+    for row in s["cap_sweep"]:
+        add(f"| {row['cap']} | {row['policy']} | {fmt_rate(row['human_review_rate'])} | {row['budget_exhausted']} | "
+            f"{row['unsafe_passes']} | {fmt_rate(row['accuracy_non_abstained'])} | {_num(row['mean_cost_usd'], 6)} |")
+    add("")
+    g = s["guard"]
+    add("## 9. Guard checks")
+    add("| call kind | calls | min actual/est | mean | max |")
+    add("|---|---|---|---|---|")
+    for k, v in g["actual_over_estimated_input"].items():
+        add(f"| {k} | {v['calls']} | {v['min']:.3f} | {v['mean']:.3f} | {v['max']:.3f} |")
+    add("")
+    add(f"Invariant violations: {g['invariant_violations']}. Documents over cap with the guard on: "
+        f"{g['documents_over_cap']}. Routed with the guard off (blind), documents over cap: "
+        + ", ".join(f"cap {c}: {n}" for c, n in g["blind_over_cap"].items()) + ".")
+    return "\n".join(out)
+
+
+# --------------------------------------------------------------------- CLI
+
+def check_split_args(args: argparse.Namespace) -> str | None:
+    """Every test split refusal, checked before anything is replayed. Returns the refusal or None."""
+    if args.split == "all":
+        return "--split all is not allowed. Evaluate dev, and test only once with --final."
+    if args.split not in ("dev", "test"):
+        return f"unknown split {args.split!r}"
+    if args.final and args.split != "test":
+        return "--final is only for --split test."
+    if args.split != "test":
+        return None
+    if not args.final:
+        return "--split test needs --final. The test split is evaluated once, at the end."
+    if FINAL_MARKER.exists():
+        m = json.loads(FINAL_MARKER.read_text(encoding="utf-8"))
+        return (f"the test split was already evaluated at {m.get('time')} (commit "
+                f"{(m.get('git_commit') or 'unknown')[:12]}, config {(m.get('config_hash') or '')[:12]}). "
+                f"See {FINAL_MARKER}. A second final run is not allowed.")
+    if FINAL_DIR.exists() and any(FINAL_DIR.iterdir()):
+        return f"{FINAL_DIR} is not empty. The final run needs a new, empty output folder."
+    given = [o for o in ("policies", "caps", "cap", "threshold", "critical_fields", "out")
+             if getattr(args, o) is not None]
+    if given:
+        return (f"{', '.join('--' + g.replace('_', '-') for g in given)} cannot be set for the final run. "
+                f"Policies and caps come from {FINAL_CONFIG}.")
+    if not FINAL_CONFIG.exists():
+        return (f"{FINAL_CONFIG} not found. The final run reads its policies and caps from that file "
+                f"(written at step 12), never from the command line.")
+    return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Evaluate policies and caps by replaying a collection offline.")
+    p.add_argument("--collection", type=Path, required=True)
+    p.add_argument("--data-dir", type=Path, default=Path("data/synthetic"))
+    p.add_argument("--split", default="dev")
+    p.add_argument("--policies", default=None, help=f"comma list or all: {', '.join(POLICIES)}")
+    p.add_argument("--caps", default=None, help=f"comma list for the sweep, default {','.join(config.CAP_SWEEP_USD)}")
+    p.add_argument("--cap", default=None, help=f"main cap in USD, default {config.DEFAULT_CAP_USD}")
+    p.add_argument("--threshold", type=float, default=None, help="confidence threshold override for every policy")
+    p.add_argument("--critical-fields", default=None, help="comma list override for every policy")
+    p.add_argument("--out", default=None, help=f"name of the output folder under {EVAL_ROOT}")
+    p.add_argument("--final", action="store_true", help="the one-time test split run")
+    args = p.parse_args(argv)
+    refusal = check_split_args(args)
+    if refusal:
+        print(f"Refused: {refusal}")
+        return 2
+
+    config_hash = None
+    if args.final:
+        raw = FINAL_CONFIG.read_bytes()
+        cfg, config_hash = json.loads(raw), sha256_hex(raw)
+        names, caps, cap = cfg["policies"], [str(c) for c in cfg["caps"]], str(cfg["cap"])
+        threshold, critical = cfg.get("threshold"), cfg.get("critical_fields")
+        out_dir = FINAL_DIR
+    else:
+        names = list(POLICIES) if args.policies in (None, "all") else [n.strip() for n in args.policies.split(",")]
+        caps = list(config.CAP_SWEEP_USD) if args.caps in (None, "sweep") else [c.strip() for c in args.caps.split(",")]
+        cap = args.cap or config.DEFAULT_CAP_USD
+        threshold = args.threshold
+        critical = [f.strip() for f in args.critical_fields.split(",")] if args.critical_fields else None
+        out_dir = None
+    try:
+        policies = [make_policy(n, threshold=threshold, critical_fields=tuple(critical) if critical else None)
+                    for n in names]
+        for c in (cap, *caps):
+            if Decimal(c) < 0:
+                raise ValueError("caps must not be negative")
+        collection = Collection.load(args.collection)
+    except (ValueError, ArithmeticError) as e:
+        print(f"Refused: {e}")
+        return 2
+    if out_dir is None:
+        out_dir = EVAL_ROOT / (args.out or f"{collection.collection_id}_{args.split}")
+
+    summary, per_doc = evaluate(collection, args.data_dir, args.split, policies, cap, caps)
+    summary["config_hash"] = config_hash or hash_obj({"policies": summary["policies"], "cap": cap, "caps": caps})
+    out_dir.mkdir(parents=True, exist_ok=True)
+    md = render(summary)
+    (out_dir / "summary.md").write_text(md + "\n", encoding="utf-8")
+    (out_dir / "summary.json").write_text(json.dumps(_j(summary), indent=1) + "\n", encoding="utf-8")
+    with (out_dir / "per_doc.jsonl").open("w", encoding="utf-8") as fh:
+        for row in per_doc:
+            fh.write(json.dumps(_j(row)) + "\n")
+    if args.final:
+        git = _git_state()
+        FINAL_MARKER.parent.mkdir(parents=True, exist_ok=True)
+        FINAL_MARKER.write_text(json.dumps({"time": datetime.now(timezone.utc).isoformat(),
+                                            "git_commit": git.get("commit"), "git_dirty": git.get("dirty"),
+                                            "config_hash": config_hash, "collection": collection.collection_id},
+                                           indent=1) + "\n", encoding="utf-8")
+    print(md)
+    print(f"\nWrote {out_dir / 'summary.md'}, summary.json and per_doc.jsonl")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
