@@ -26,6 +26,7 @@ from docagent.hashing import ZERO_HASH, canonical_json, hash_obj, to_plain
 STEPS = (
     "run_start", "doc_received", "docintel", "tier1", "tier2", "tier2_lines",
     "validation", "budget_mask", "match", "decision", "run_end",
+    "human_review",  # a reviewer resolving a queued item, written after the run by docagent.review
 )
 FIELDS = (
     "seq", "ts", "run_id", "task_id", "step", "actor", "input_hash", "output", "confidence",

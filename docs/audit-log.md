@@ -16,7 +16,7 @@ Every run with `--audit` writes `logs/audit/<run_id>.jsonl`: one JSON object per
 | `output` | The structured result of the step, or `{"redacted": true, "sha256": ...}` when outputs are not stored |
 | `confidence` | Document Intelligence per-field confidence for `docintel`, lowest critical-field confidence for `validation`, otherwise null |
 | `cost` | Worst case, actual, `from_cache` and `usage_known` for costed steps. Cap, spent and remaining for budget and decision steps |
-| `decision` | `match`, `mismatch` or `human_review` where the step decides something |
+| `decision` | `match`, `mismatch` or `human_review` where the step decides something. `approve` or `reject` on a `human_review` step |
 | `reason_codes` | Spec section 7 reason codes, sorted, where relevant |
 | `prev_hash` | `hash` of the previous entry, 64 zeros for the first entry |
 | `hash` | SHA-256 of this entry, see Hashing |
@@ -34,6 +34,7 @@ Every run with `--audit` writes `logs/audit/<run_id>.jsonl`: one JSON object per
 | `match` | Only if the matcher ran | Every matcher finding (rule, band, invoice value, ledger value, detail) and the matched ledger row |
 | `decision` | End of each document | Final decision, reason codes, which stage decided, spend against cap |
 | `run_end` | Once, after the last document | Summary of decisions and total spend |
+| `human_review` | When a reviewer resolves a queued item, usually after `run_end` | Reviewer, action (approve or reject), note, and a pointer (seq and hash) to the original `decision` entry. `actor` is `reviewer:<id>`, `input_hash` is the SHA-256 of the queue item the reviewer saw. See docs/review-queue.md |
 
 Costed steps are written from the cost guard's hooks as they happen, not at the end of the document, and every line is flushed and fsynced before the next action starts. If the process dies halfway through a document, every charge made so far is already in the log.
 

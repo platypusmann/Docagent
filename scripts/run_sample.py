@@ -26,6 +26,7 @@ from docagent.extraction.models import RunLimits, RunState
 from docagent.hashing import sha256_hex
 from docagent.ledger import read_ledger
 from docagent.matcher import Matcher
+from docagent.review import ENQUEUE_MISMATCH_DEFAULT, ReviewQueue, queue_path
 from docagent.runner import process_document, run_manifest
 
 
@@ -41,6 +42,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--audit-dir", type=Path, default=Path("logs/audit"))
     p.add_argument("--redact-outputs", action="store_true", help="audit log stores hashes instead of step outputs")
     p.add_argument("--telemetry", action="store_true", help="send spans and anchors to Application Insights")
+    p.add_argument("--queue", action="store_true", help="enqueue documents for human review (needs --audit)")
+    p.add_argument("--queue-mismatches", action="store_true", help="also enqueue mismatch decisions")
+    p.add_argument("--review-dir", type=Path, default=Path("logs/review"))
     args = p.parse_args(argv)
 
     if args.limit < 1:
@@ -80,6 +84,13 @@ def main(argv: list[str] | None = None) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / f"{run_id}.jsonl"
 
+    if args.queue and not args.audit:
+        print("--queue needs --audit: queue items point at audit decision entries")
+        return 2
+    queue = None
+    if args.queue:
+        queue = ReviewQueue(queue_path(run_id, args.review_dir),
+                            enqueue_mismatch=args.queue_mismatches or ENQUEUE_MISMATCH_DEFAULT)
     audit = None
     if args.audit:
         audit = AuditLogger(log_path(run_id, args.audit_dir), run_id, store_outputs=not args.redact_outputs)
@@ -88,6 +99,8 @@ def main(argv: list[str] | None = None) -> int:
             "data_dir": str(args.data_dir), "ledger_sha256": sha256_hex(ledger_path.read_bytes()),
             "ground_truth_sha256": sha256_hex((args.data_dir / "ground_truth.jsonl").read_bytes()),
             "telemetry": telemetry.enabled(), "store_outputs": audit.store_outputs,
+            "review_policy": queue.policy if queue else None,
+            "review_queue": str(queue.path) if queue else None,
         }))
         print(f"Audit log: {audit.path}")
 
@@ -95,7 +108,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Run limits: max_docs {run.limits.max_docs}, max_total_tokens {run.limits.max_total_tokens}\n")
 
     try:
-        return _run(args, docs, matcher, docintel, run, cap, out_path, audit, extractor)
+        return _run(args, docs, matcher, docintel, run, cap, out_path, audit, extractor, queue)
     finally:
         if audit is not None:
             audit.close()  # releases the lock even after an error
@@ -103,7 +116,7 @@ def main(argv: list[str] | None = None) -> int:
             telemetry.flush()
 
 
-def _run(args, docs, matcher, docintel, run, cap, out_path, audit, extractor) -> int:
+def _run(args, docs, matcher, docintel, run, cap, out_path, audit, extractor, queue=None) -> int:
     decisions = []
     with out_path.open("w", encoding="utf-8") as fh:
         for rec in docs:
@@ -111,7 +124,8 @@ def _run(args, docs, matcher, docintel, run, cap, out_path, audit, extractor) ->
                 print(f"Run stopped: {run.aborted}")
                 break
             try:
-                d = process_document(args.data_dir / rec["file"], rec["doc_id"], matcher, extractor, cap, audit=audit)
+                d = process_document(args.data_dir / rec["file"], rec["doc_id"], matcher, extractor, cap, audit=audit,
+                                     queue=queue)
             except Exception as e:  # stop on the first error, never loop
                 print(f"ERROR on {rec['doc_id']}: {type(e).__name__}: {e}")
                 print(f"Partial results in {out_path}" + (f", audit log {audit.path} (no run_end)" if audit else ""))
@@ -168,6 +182,10 @@ def _run(args, docs, matcher, docintel, run, cap, out_path, audit, extractor) ->
             "results_file": str(out_path)},
             cost={"spent": spent})
         telemetry.anchor(audit, "run_end")
+        if queue is not None:
+            from docagent.review import _cmd_stats
+            print(f"  review queue: {queue.path} (policy {queue.policy})")
+            _cmd_stats(queue)
         audit.close()
         res = verify(audit.path, anchors_path(audit.path))
         print(f"  audit: {res.summary()}")

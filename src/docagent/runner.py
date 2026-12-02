@@ -79,9 +79,17 @@ def process_document(
     cost_model: CostModel | None = None,
     enforce: bool = True,
     audit: Any = None,
+    queue: Any = None,
 ) -> DocumentDecision:
-    """One document, one TaskBudget. Returns the decision with a budget block attached."""
+    """One document, one TaskBudget. Returns the decision with a budget block attached.
+
+    With a review queue, a document whose decision the queue's policy covers is
+    enqueued right after its decision entry is written, pointing at that entry.
+    """
+    if queue is not None and audit is None:
+        raise ValueError("a review queue needs an audit log: queue items point at audit decision entries")
     budget = TaskBudget(cap_usd, cost_model or build_cost_model(extractor.settings), enforce=enforce)
+    unvalidated: dict[str, Any] = {}  # last raw outputs, shown to a reviewer when nothing was accepted
     log = audit if audit is not None else _NoAudit()
     pdf_path = Path(pdf_path)
     pdf_bytes = pdf_path.read_bytes()
@@ -111,6 +119,11 @@ def process_document(
                          "max_output_tokens": planned.max_output_tokens})
             log.log(planned.kind, task_id=task_id, actor=planned.deployment, input_hash=usage.input_hash,
                     output=usage.output, confidence=usage.confidence, cost=cost)
+            if usage.output:
+                if planned.kind == "docintel" and "fields" in usage.output:
+                    unvalidated["docintel"] = usage.output["fields"]
+                elif isinstance(usage.output.get("content"), dict):
+                    unvalidated[planned.kind] = usage.output["content"]
 
         extraction = extractor.extract(pdf_bytes, task_id, before_call=before_call, after_call=after_call)
 
@@ -133,7 +146,7 @@ def process_document(
                     decision=decision.decision, reason_codes=decision.reason_codes)
 
         b = decision.budget
-        log.log("decision", task_id=task_id, actor="runner", input_hash=fields_hash,
+        decision_entry = log.log("decision", task_id=task_id, actor="runner", input_hash=fields_hash,
                 output={"source": decision.source, "tier_used": decision.tier_used,
                         "extraction_status": decision.extraction_status,
                         "matched_ledger_index": decision.matched_ledger_index,
@@ -141,6 +154,13 @@ def process_document(
                         "invariant_violated": b["invariant_violated"]},
                 cost={"cap": b["cap"], "spent": b["spent"], "remaining": b["remaining"]},
                 decision=decision.decision, reason_codes=decision.reason_codes)
+
+        if queue is not None and queue.should_enqueue(decision.decision):
+            row = matcher.index.rows[decision.matched_ledger_index] if decision.matched_ledger_index is not None else None
+            queue.enqueue(decision, decision_entry, audit_file=audit.path, pdf_path=pdf_path,
+                          fields=extraction.fields, unvalidated=unvalidated or None,
+                          escalation_reasons=extraction.escalation_reasons,
+                          ledger_row=row.model_dump(mode="json") if row is not None else None)
 
         telemetry.set_document_result(span, decision)
         if audit is not None:
