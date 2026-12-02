@@ -32,10 +32,34 @@ IMAGE_DETAIL = "high"  # small print on invoices, low detail (512px) is not legi
 # 2x3 tiles of 512px, 6 * 170 + 85 = 1105. Calibrate against the trace.
 IMAGE_TOKENS_ESTIMATE = 1105
 
-# Input token estimate: characters / 4 for text, including the JSON schema.
-CHARS_PER_TOKEN = 4
+# Input token estimate: tiktoken (o200k_base) count of the request text, that
+# is the system and user messages plus the response_format JSON as sent, plus
+# REQUEST_OVERHEAD_TOKENS, plus IMAGE_TOKENS_ESTIMATE per image.
+#
+# Calibrated with scripts/calibrate_tokens.py on 2026-12-02 against 7 real calls
+# (5 Tier 1, 2 Tier 2) from the 5 dev sample documents. Seven calls is a small
+# sample. Recalibrate after any prompt or schema change and on more documents.
+# The residual (actual minus tiktoken count) was the same on every call of a
+# kind: -117 for Tier 1, -311 for Tier 2. The constant is negative because the
+# raw JSON schema tokenises to more than the service actually bills for it,
+# which outweighs the hidden per-message formatting tokens. Rule used: largest
+# residual (-117) plus a 25 token margin. Tier 2 with line items has no
+# calibration calls yet, its schema is counted the same way.
+REQUEST_OVERHEAD_TOKENS = -92
 
 CACHE_DIR = Path("data/cache")
+
+# Cost cap (step 8). Prices live in docagent/pricing.py.
+DEFAULT_CAP_USD = "0.05"  # per document
+CAP_SWEEP_USD = ("0.012", "0.02", "0.036", "0.046")
+# The worst case multiplies the input estimate by a margin. With the tokenizer
+# estimate, every calibration call came in at or below its estimate (Tier 1 at
+# 0.98 of it, Tier 2 at 0.90 to 0.91). Text-only lowered from 1.25 (needed for
+# the old chars / 4 estimate, which ran up to 18 percent under) to 1.10.
+SAFETY_TEXT = "1.10"
+SAFETY_IMAGE = "1.10"
+# Which priced model each tier's deployment runs. Deployment names come from .env.
+TIER_MODELS = {"tier1": "gpt-5-mini", "tier2": "gpt-5"}
 
 
 @dataclass(frozen=True)

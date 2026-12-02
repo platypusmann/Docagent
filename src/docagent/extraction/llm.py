@@ -126,21 +126,52 @@ def build_messages(
     return [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": content}]
 
 
-def estimate_input_tokens(messages: list[dict], schema: type[BaseModel]) -> int:
-    """Characters / 4 for all text plus the schema, plus a constant per image."""
-    chars = len(json.dumps(response_format(schema)))
+def prompt_fingerprint() -> str:
+    """Hash of every fixed part of a request (prompts and schemas). If it changes, recalibrate the token estimate."""
+    import hashlib
+
+    parts = [SYSTEM_PROMPT, LINES_INSTRUCTION, json.dumps(response_format(LLMHeader)),
+             json.dumps(response_format(LLMHeaderWithLines))]
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
+
+
+def request_text(messages: list[dict], schema: type[BaseModel]) -> tuple[list[str], int]:
+    """Every text string the request carries, and the number of images.
+
+    The text is the system and user message text plus the response_format JSON
+    exactly as it is sent. Image parts are counted, not tokenised: their tokens
+    come from IMAGE_TOKENS_ESTIMATE.
+    """
+    texts = [json.dumps(response_format(schema))]
     images = 0
     for m in messages:
         c = m["content"]
         if isinstance(c, str):
-            chars += len(c)
+            texts.append(c)
         else:
             for part in c:
                 if part["type"] == "text":
-                    chars += len(part["text"])
+                    texts.append(part["text"])
                 else:
                     images += 1
-    return chars // config.CHARS_PER_TOKEN + images * config.IMAGE_TOKENS_ESTIMATE
+    return texts, images
+
+
+def count_request_text_tokens(messages: list[dict], schema: type[BaseModel]) -> tuple[int, int]:
+    """(tiktoken count of the request text, number of images)."""
+    from docagent.extraction.tokens import count_tokens
+
+    texts, images = request_text(messages, schema)
+    return sum(count_tokens(t) for t in texts), images
+
+
+def estimate_input_tokens(messages: list[dict], schema: type[BaseModel]) -> int:
+    """Tokenizer count of the real request text, plus fixed request overhead, plus a constant per image.
+
+    Computed from the messages about to be sent, immediately before each call.
+    """
+    text_tokens, images = count_request_text_tokens(messages, schema)
+    return max(0, text_tokens + config.REQUEST_OVERHEAD_TOKENS) + images * config.IMAGE_TOKENS_ESTIMATE
 
 
 def render_page_image(pdf_bytes: bytes) -> str:
@@ -174,6 +205,7 @@ class LLMCall:
     latency_s: float
     raw_content: str | None
     detail: str = ""
+    usage_known: bool = True  # False when the request may have been billed but no usage came back
 
 
 class LLMClient:
@@ -195,8 +227,10 @@ class LLMClient:
                 max_completion_tokens=max_completion_tokens,
             )
         except openai.APIError as e:
+            # No usage came back. The request may still have been billed, so
+            # the cost guard charges this call at its worst case.
             return LLMCall(False, "api_error", None, None, 0, 0, 0, round(self.clock() - start, 3), None,
-                           detail=f"{type(e).__name__}: {str(e)[:300]}")
+                           detail=f"{type(e).__name__}: {str(e)[:300]}", usage_known=False)
         latency = round(self.clock() - start, 3)
 
         usage = getattr(completion, "usage", None)
@@ -211,8 +245,11 @@ class LLMClient:
         content = getattr(msg, "content", None)
         refusal = getattr(msg, "refusal", None)
 
+        usage_known = usage is not None
+
         def fail(kind: str, detail: str = "") -> LLMCall:
-            return LLMCall(False, kind, None, finish, in_tok, out_tok, reasoning, latency, content, detail)
+            return LLMCall(False, kind, None, finish, in_tok, out_tok, reasoning, latency, content, detail,
+                           usage_known)
 
         if finish == "length":
             return fail("length", f"hit max_completion_tokens with {reasoning} reasoning tokens")
@@ -226,4 +263,5 @@ class LLMClient:
             parsed = schema.model_validate_json(content)
         except ValidationError as e:
             return fail("parse", "; ".join(f"{'.'.join(map(str, err['loc']))}: {err['type']}" for err in e.errors())[:300])
-        return LLMCall(True, None, parsed, finish, in_tok, out_tok, reasoning, latency, content)
+        return LLMCall(True, None, parsed, finish, in_tok, out_tok, reasoning, latency, content,
+                       usage_known=usage_known)

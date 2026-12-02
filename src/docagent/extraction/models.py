@@ -40,6 +40,20 @@ class PlannedCall:
     est_input_tokens: int
     max_output_tokens: int
     pages: int = 0
+    images: int = 0  # page images attached (sets the input safety factor)
+
+
+@dataclass
+class CallUsage:
+    """What a costed action actually used. Passed to after_call, including for failed calls."""
+
+    prompt_tokens: int = 0
+    completion_tokens: int = 0  # includes reasoning tokens
+    reasoning_tokens: int = 0
+    pages: int = 0
+    usage_known: bool = True  # False: the call started but usage never came back
+    from_cache: bool = False
+    outcome: str = "ok"
 
 
 @dataclass

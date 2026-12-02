@@ -24,12 +24,14 @@ from docagent.extraction.llm import (
     LLMCall, LLMClient, LLMHeader, LLMHeaderWithLines, build_messages, estimate_input_tokens, render_page_image,
 )
 from docagent.extraction.models import (
-    ABORTED, EXTRACTED, HUMAN_REVIEW, DIExtraction, ExtractionResult, PlannedCall, RunState, TraceEntry,
+    ABORTED, EXTRACTED, HUMAN_REVIEW, CallUsage, DIExtraction, ExtractionResult, PlannedCall, RunState,
+    TraceEntry,
 )
 from docagent.reference_rules import CheckResult, internal_checks
 from docagent.schema import InvoiceFields, LineItem
 
 BeforeCall = Callable[[PlannedCall], bool]
+AfterCall = Callable[[PlannedCall, CallUsage], object]
 
 _MONEY = re.compile(r"^-?\d+(\.\d+)?$")
 _ISO_CURRENCY = re.compile(r"^[A-Z]{3}$")
@@ -38,6 +40,10 @@ _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 def allow_all(_: PlannedCall) -> bool:
     return True
+
+
+def ignore_usage(_: PlannedCall, __: CallUsage) -> None:
+    return None
 
 
 # ------------------------------------------------------------------ validation
@@ -171,13 +177,19 @@ class Extractor:
         before_call: BeforeCall | None = None,
         run: RunState | None = None,
         render_image: Callable[[bytes], str] = render_page_image,
+        after_call: AfterCall | None = None,
     ) -> None:
         self.docintel = docintel
         self.llm = llm
         self.settings = settings
         self.before_call = before_call or allow_all
+        self.after_call = after_call or ignore_usage
         self.run = run or RunState()
         self.render_image = render_image
+        # Hooks for the extract() call in progress. A per-document guard passes
+        # its own, while the clients, DI cache and throttle live for the whole run.
+        self._before: BeforeCall = self.before_call
+        self._after: AfterCall = self.after_call
 
     # Returns a finished result if the call may not go ahead, else None.
     def _gate(self, planned: PlannedCall, res: ExtractionResult) -> ExtractionResult | None:
@@ -188,7 +200,7 @@ class Extractor:
             res.trace.append(TraceEntry(planned.kind, planned.deployment, est_input_tokens=planned.est_input_tokens,
                                         outcome="blocked", detail="run limit"))
             return res
-        if not self.before_call(planned):
+        if not self._before(planned):
             res.status = HUMAN_REVIEW
             res.reason_codes = ["budget_exhausted"]
             res.trace.append(TraceEntry(planned.kind, planned.deployment, est_input_tokens=planned.est_input_tokens,
@@ -197,15 +209,19 @@ class Extractor:
         return None
 
     def _llm(self, kind: str, messages: list[dict], schema: type[BaseModel],
-             res: ExtractionResult) -> LLMCall | ExtractionResult:
+             res: ExtractionResult, images: int = 0) -> LLMCall | ExtractionResult:
         cs = self.settings.calls[kind]
         deployment = self.settings.deployment_for(kind)
         est = estimate_input_tokens(messages, schema)
-        stop = self._gate(PlannedCall(kind, deployment, est, cs.max_completion_tokens), res)
+        planned = PlannedCall(kind, deployment, est, cs.max_completion_tokens, images=images)
+        stop = self._gate(planned, res)
         if stop is not None:
             return stop
         call = self.llm.call(deployment, messages, schema, cs.reasoning_effort, cs.max_completion_tokens)
         self.run.charge(call.input_tokens + call.output_tokens)
+        # Every call that went out is reported, failed or not, so the guard charges it.
+        self._after(planned, CallUsage(call.input_tokens, call.output_tokens, call.reasoning_tokens,
+                                       usage_known=call.usage_known, outcome=call.failure or "ok"))
         res.trace.append(TraceEntry(
             kind, deployment, call.latency_s, est, call.input_tokens, call.output_tokens, call.reasoning_tokens,
             call.finish_reason, outcome=call.failure or "ok", detail=call.detail,
@@ -221,14 +237,32 @@ class Extractor:
         res.reason_codes = []
         return res
 
-    def extract(self, pdf_bytes: bytes, doc_id: str = "") -> ExtractionResult:
+    def extract(self, pdf_bytes: bytes, doc_id: str = "", *, before_call: BeforeCall | None = None,
+                after_call: AfterCall | None = None) -> ExtractionResult:
+        """Run one document. before_call and after_call override the instance hooks for this call only."""
+        self._before = before_call or self.before_call
+        self._after = after_call or self.after_call
+        try:
+            return self._extract(pdf_bytes, doc_id)
+        finally:
+            self._before, self._after = self.before_call, self.after_call
+
+    def _extract(self, pdf_bytes: bytes, doc_id: str) -> ExtractionResult:
         res = ExtractionResult(doc_id=doc_id)
 
-        # 1. Document Intelligence.
-        stop = self._gate(PlannedCall("docintel", config.DOCINTEL_MODEL, 0, 0, pages=1), res)
+        # 1. Document Intelligence. A cached result is charged like a live one, so
+        # cost and cap behaviour do not depend on what happens to be cached.
+        planned = PlannedCall("docintel", config.DOCINTEL_MODEL, 0, 0, pages=1)
+        stop = self._gate(planned, res)
         if stop is not None:
             return stop
-        di, entry = self.docintel.analyze(pdf_bytes)
+        try:
+            di, entry = self.docintel.analyze(pdf_bytes)
+        except Exception:
+            # The request may have been billed. Charge it before the error propagates.
+            self._after(planned, CallUsage(pages=1, usage_known=False, outcome="api_error"))
+            raise
+        self._after(planned, CallUsage(pages=1, from_cache=entry.cached))
         res.trace.append(entry)
         res.di_confidence = {k: round(f.confidence, 3) for k, f in di.fields.items()}
 
@@ -260,7 +294,7 @@ class Extractor:
         schema = LLMHeaderWithLines if want_lines else LLMHeader
         messages = build_messages(di, escalation_reasons=reasons, image_data_url=self.render_image(pdf_bytes),
                                   want_lines=want_lines)
-        t2 = self._llm(kind, messages, schema, res)
+        t2 = self._llm(kind, messages, schema, res, images=1)
         if isinstance(t2, ExtractionResult):
             return t2
         # 7. Tier 2 replaces Tier 1, no merge.

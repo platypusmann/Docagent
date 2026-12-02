@@ -1,0 +1,438 @@
+{
+ "note": "Real Azure prompt token counts for the 5 dev sample documents, with the DI data build_messages needs to rebuild each request. Written by scripts/calibrate_tokens.py.",
+ "encoding": "o200k_base",
+ "prompt_fingerprint": "f0b22416eaef7cee55cc444d3e4990135a543af13c11675b6e155557da1d0738",
+ "calls": [
+  {
+   "doc_id": "doc_0001",
+   "step": "tier1",
+   "actual_input_tokens": 1271,
+   "escalation_reasons": [],
+   "di": {
+    "fields": {
+     "vendor_name": {
+      "value": "Wattlebird Office Supplies Pty Ltd",
+      "content": "Wattlebird Office Supplies Pty Ltd",
+      "confidence": 0.915
+     },
+     "abn": {
+      "value": "95 160 607 159",
+      "content": "95 160 607 159",
+      "confidence": 0.92
+     },
+     "invoice_number": {
+      "value": "WOS-6855",
+      "content": "WOS-6855",
+      "confidence": 0.967
+     },
+     "invoice_date": {
+      "value": "2026-01-06",
+      "content": "06/01/2026",
+      "confidence": 0.968
+     },
+     "due_date": {
+      "value": "2026-02-05",
+      "content": "05/02/2026",
+      "confidence": 0.968
+     },
+     "subtotal": {
+      "value": "4393.07",
+      "content": "$4,393.07",
+      "confidence": 0.968
+     },
+     "gst": {
+      "value": "439.31",
+      "content": "$439.31",
+      "confidence": 0.967
+     },
+     "total": {
+      "value": "4832.38",
+      "content": "$4,832.38",
+      "confidence": 0.967
+     },
+     "po_number": {
+      "value": "PO-51237",
+      "content": "PO-51237",
+      "confidence": 0.967
+     },
+     "currency": {
+      "value": "AUD",
+      "content": "$",
+      "confidence": 0.967
+     }
+    },
+    "content": "TAX INVOICE\nWattlebird Office Supplies Pty Ltd\nInvoice No.\nWOS-6855\nDate\n294 Burke Rd\n06/01/2026\nFremantle WA 6160\nDue date\n05/02/2026\nAustralia\nPO number\nPO-51237\nABN 95 160 607 159\nBill to\nTuait Bay Retail Group Pty Ltd\n3/45 Albert Rd\nSouth Melbourne VIC 3205\nDescription\nQty\nUnit price\nAmount\nToner cartridge, black\n2\n$130.54\n$261.08\nDesk organiser set\n6\n$26.80\n$160.80\nErgonomic chair\n3\n$510.88\n$1,532.64\nWhiteboard markers, box of 12\n12\n$23.85\n$286.20\nDelivery\n$40.07\nA4 copy paper, carton of 5 reams\n8\n$51.44\n$411.52\nToner cartridge, black (additional)\n11\n$133.96\n$1,473.56\nDesk organiser set (additional)\n10\n$22.72\n$227.20\nSubtotal\n$4,393.07\nGST\n$439.31\nTotal inc GST\n$4,832.38\nAll amounts in AUD .- Payment by EFT within terms. Thank you for your business"
+   }
+  },
+  {
+   "doc_id": "doc_0002",
+   "step": "tier1",
+   "actual_input_tokens": 1101,
+   "escalation_reasons": [],
+   "di": {
+    "fields": {
+     "vendor_name": {
+      "value": "Echidna Engineering Pty Ltd",
+      "content": "Echidna Engineering Pty Ltd",
+      "confidence": 0.723
+     },
+     "abn": {
+      "value": "74 564 967 419",
+      "content": "74 564 967 419",
+      "confidence": 0.915
+     },
+     "invoice_number": {
+      "value": "EEN1325",
+      "content": "EEN1325",
+      "confidence": 0.987
+     },
+     "invoice_date": {
+      "value": "2026-08-29",
+      "content": "29 Aug 2026",
+      "confidence": 0.93
+     },
+     "due_date": {
+      "value": "2026-09-05",
+      "content": "5 Sep 2026",
+      "confidence": 0.93
+     },
+     "subtotal": {
+      "value": "184.34",
+      "content": "$184.34",
+      "confidence": 0.986
+     },
+     "gst": {
+      "value": "18.43",
+      "content": "$18.43",
+      "confidence": 0.986
+     },
+     "total": {
+      "value": "202.77",
+      "content": "$202.77",
+      "confidence": 0.985
+     },
+     "po_number": {
+      "value": "PO-50966",
+      "content": "PO-50966",
+      "confidence": 0.986
+     },
+     "currency": {
+      "value": "AUD",
+      "content": "$",
+      "confidence": 0.985
+     }
+    },
+    "content": "Echidna Engineering Pty Ltd\n43 Burke Rd, Braddon ACT 2612, Australia\nA.B.N. 74 564 967 419\nTax Invoice\nInvoice #\nIssue date\nPayment due\nPurchase order\nEEN1325\n29 Aug 2026\n5 Sep 2026\nPO-50966\nCustomer: Acacia Ridge Holdings Pty Ltd, Level 9, 120 Spencer St, Melbourne VIC 3000\nItem\nQuantity\nRate\nLine total\nMaterials and consumables\n$184.34\nAmount excl. GST\n$184.34\nGST (10%)\n$18.43\nTotal Amount Due\n$202.77"
+   }
+  },
+  {
+   "doc_id": "doc_0002",
+   "step": "tier2",
+   "actual_input_tokens": 2042,
+   "escalation_reasons": [
+    "low_di_confidence:vendor_name=0.72"
+   ],
+   "di": {
+    "fields": {
+     "vendor_name": {
+      "value": "Echidna Engineering Pty Ltd",
+      "content": "Echidna Engineering Pty Ltd",
+      "confidence": 0.723
+     },
+     "abn": {
+      "value": "74 564 967 419",
+      "content": "74 564 967 419",
+      "confidence": 0.915
+     },
+     "invoice_number": {
+      "value": "EEN1325",
+      "content": "EEN1325",
+      "confidence": 0.987
+     },
+     "invoice_date": {
+      "value": "2026-08-29",
+      "content": "29 Aug 2026",
+      "confidence": 0.93
+     },
+     "due_date": {
+      "value": "2026-09-05",
+      "content": "5 Sep 2026",
+      "confidence": 0.93
+     },
+     "subtotal": {
+      "value": "184.34",
+      "content": "$184.34",
+      "confidence": 0.986
+     },
+     "gst": {
+      "value": "18.43",
+      "content": "$18.43",
+      "confidence": 0.986
+     },
+     "total": {
+      "value": "202.77",
+      "content": "$202.77",
+      "confidence": 0.985
+     },
+     "po_number": {
+      "value": "PO-50966",
+      "content": "PO-50966",
+      "confidence": 0.986
+     },
+     "currency": {
+      "value": "AUD",
+      "content": "$",
+      "confidence": 0.985
+     }
+    },
+    "content": "Echidna Engineering Pty Ltd\n43 Burke Rd, Braddon ACT 2612, Australia\nA.B.N. 74 564 967 419\nTax Invoice\nInvoice #\nIssue date\nPayment due\nPurchase order\nEEN1325\n29 Aug 2026\n5 Sep 2026\nPO-50966\nCustomer: Acacia Ridge Holdings Pty Ltd, Level 9, 120 Spencer St, Melbourne VIC 3000\nItem\nQuantity\nRate\nLine total\nMaterials and consumables\n$184.34\nAmount excl. GST\n$184.34\nGST (10%)\n$18.43\nTotal Amount Due\n$202.77"
+   }
+  },
+  {
+   "doc_id": "doc_0003",
+   "step": "tier1",
+   "actual_input_tokens": 1157,
+   "escalation_reasons": [],
+   "di": {
+    "fields": {
+     "vendor_name": {
+      "value": "SOUTHERN CROSS PLUMBING LTD",
+      "content": "SOUTHERN CROSS PLUMBING LTD",
+      "confidence": 0.917
+     },
+     "abn": {
+      "value": "85655125674",
+      "content": "85655125674",
+      "confidence": 0.983
+     },
+     "invoice_number": {
+      "value": "INV-001324",
+      "content": "INV-001324",
+      "confidence": 0.984
+     },
+     "invoice_date": {
+      "value": "2026-10-10",
+      "content": "10/10/2026",
+      "confidence": 0.984
+     },
+     "due_date": {
+      "value": "2026-11-09",
+      "content": "09/11/2026",
+      "confidence": 0.983
+     },
+     "subtotal": {
+      "value": "1011.58",
+      "content": "$1,011.58",
+      "confidence": 0.984
+     },
+     "gst": {
+      "value": "101.16",
+      "content": "$101.16",
+      "confidence": 0.984
+     },
+     "total": {
+      "value": "1112.74",
+      "content": "$1,112.74",
+      "confidence": 0.984
+     },
+     "po_number": {
+      "value": "PO-52447",
+      "content": "PO-52447",
+      "confidence": 0.983
+     },
+     "currency": {
+      "value": "AUD",
+      "content": "$",
+      "confidence": 0.984
+     }
+    },
+    "content": "SOUTHERN CROSS PLUMBING LTD\nINVOICE\n206 Lygon St\nFootscray VIC 3011\nAustralia\nABN: 85655125674\nInvoice Number\n: INV-001324\nINVOICE TO:\nInvoice Date\n: 10/10/2026\nAcacia Ridge Holdings Pty Ltd\nTerms / Due\n: 09/11/2026\nLevel 9, 120 Spencer St\nYour Ref (PO)\n: PO-52447\nMelbourne VIC 3000\nCurrency\n: AUD\nDESCRIPTION\nQTY\nPRICE\nAMOUNT\nPVC conduit 4m\n11\n$20.78\n$228.58\nLabour, qualified tradesperson (hr)\n6\n$130.50\n$783.00\nNet amount\n$1,011.58\nGST\n$101.16\nTOTAL (AUD)\n$1,112.74"
+   }
+  },
+  {
+   "doc_id": "doc_0005",
+   "step": "tier1",
+   "actual_input_tokens": 1234,
+   "escalation_reasons": [],
+   "di": {
+    "fields": {
+     "vendor_name": {
+      "value": "Platypus Print Works Pty Ltd",
+      "content": "Platypus Print Works Pty Ltd",
+      "confidence": 0.649
+     },
+     "abn": {
+      "value": "86 365 564 729",
+      "content": "86 365 564 729",
+      "confidence": 0.908
+     },
+     "invoice_number": {
+      "value": "INV-002967",
+      "content": "INV-002967",
+      "confidence": 0.984
+     },
+     "invoice_date": {
+      "value": "2026-05-13",
+      "content": "13/05/2026",
+      "confidence": 0.984
+     },
+     "due_date": {
+      "value": "2026-06-12",
+      "content": "12/06/2026",
+      "confidence": 0.984
+     },
+     "subtotal": {
+      "value": "8904.68",
+      "content": "$8,904.68",
+      "confidence": 0.984
+     },
+     "gst": {
+      "value": "890.47",
+      "content": "$890.47",
+      "confidence": 0.982
+     },
+     "total": {
+      "value": "9795.15",
+      "content": "$9,795.15",
+      "confidence": 0.982
+     },
+     "po_number": {
+      "value": "-",
+      "content": "-",
+      "confidence": 0.415
+     },
+     "currency": {
+      "value": "AUD",
+      "content": "$",
+      "confidence": 0.982
+     }
+    },
+    "content": "Platypus Print Works Pty Ltd\n295 Victoria St, Brunswick VIC 3056, Australia\nA.B.N. 86 365 564 729\nTax Invoice\nInvoice #\nIssue date\nPayment due\nPurchase order\nINV-002967\n13/05/2026\n12/06/2026\n-\nCustomer: Tuart Bay Retail Group Pty Ltd, 3/45 Albert Rd, South Melbourne VIC 3205\nItem\nQuantity\nRate\nLine total\nBrochure tri-fold, 1000 units\n7\n$419.09\n$2,933.63\nPull-up banner\n1\n$164.31\n$164.31\nA1 poster print\n2\n$30.62\n$61.24\nBusiness cards, 500 pack\n10\n$50.31\n$503.10\nDesign and artwork\n$577.15\nCourier delivery\n$53.85\nBrochure tri-fold, 1000 units (additional)\n5\n$476.24\n$2,381.20\nPull-up banner (additional)\n12\n$185.85\n$2,230.20\nAmount excl. GST\n$8,904.68\nGST (10%)\n$890.47\nTotal Amount Due\n$9,795.15"
+   }
+  },
+  {
+   "doc_id": "doc_0005",
+   "step": "tier2",
+   "actual_input_tokens": 2175,
+   "escalation_reasons": [
+    "low_di_confidence:vendor_name=0.65"
+   ],
+   "di": {
+    "fields": {
+     "vendor_name": {
+      "value": "Platypus Print Works Pty Ltd",
+      "content": "Platypus Print Works Pty Ltd",
+      "confidence": 0.649
+     },
+     "abn": {
+      "value": "86 365 564 729",
+      "content": "86 365 564 729",
+      "confidence": 0.908
+     },
+     "invoice_number": {
+      "value": "INV-002967",
+      "content": "INV-002967",
+      "confidence": 0.984
+     },
+     "invoice_date": {
+      "value": "2026-05-13",
+      "content": "13/05/2026",
+      "confidence": 0.984
+     },
+     "due_date": {
+      "value": "2026-06-12",
+      "content": "12/06/2026",
+      "confidence": 0.984
+     },
+     "subtotal": {
+      "value": "8904.68",
+      "content": "$8,904.68",
+      "confidence": 0.984
+     },
+     "gst": {
+      "value": "890.47",
+      "content": "$890.47",
+      "confidence": 0.982
+     },
+     "total": {
+      "value": "9795.15",
+      "content": "$9,795.15",
+      "confidence": 0.982
+     },
+     "po_number": {
+      "value": "-",
+      "content": "-",
+      "confidence": 0.415
+     },
+     "currency": {
+      "value": "AUD",
+      "content": "$",
+      "confidence": 0.982
+     }
+    },
+    "content": "Platypus Print Works Pty Ltd\n295 Victoria St, Brunswick VIC 3056, Australia\nA.B.N. 86 365 564 729\nTax Invoice\nInvoice #\nIssue date\nPayment due\nPurchase order\nINV-002967\n13/05/2026\n12/06/2026\n-\nCustomer: Tuart Bay Retail Group Pty Ltd, 3/45 Albert Rd, South Melbourne VIC 3205\nItem\nQuantity\nRate\nLine total\nBrochure tri-fold, 1000 units\n7\n$419.09\n$2,933.63\nPull-up banner\n1\n$164.31\n$164.31\nA1 poster print\n2\n$30.62\n$61.24\nBusiness cards, 500 pack\n10\n$50.31\n$503.10\nDesign and artwork\n$577.15\nCourier delivery\n$53.85\nBrochure tri-fold, 1000 units (additional)\n5\n$476.24\n$2,381.20\nPull-up banner (additional)\n12\n$185.85\n$2,230.20\nAmount excl. GST\n$8,904.68\nGST (10%)\n$890.47\nTotal Amount Due\n$9,795.15"
+   }
+  },
+  {
+   "doc_id": "doc_0020",
+   "step": "tier1",
+   "actual_input_tokens": 1148,
+   "escalation_reasons": [],
+   "di": {
+    "fields": {
+     "vendor_name": {
+      "value": "Hollowmere Research Ltd",
+      "content": "Hollowmere Research Ltd",
+      "confidence": 0.932
+     },
+     "abn": {
+      "value": null,
+      "content": null,
+      "confidence": 0.0
+     },
+     "invoice_number": {
+      "value": "HMR625",
+      "content": "HMR625",
+      "confidence": 0.985
+     },
+     "invoice_date": {
+      "value": "2026-01-21",
+      "content": "21/01/2026",
+      "confidence": 0.985
+     },
+     "due_date": {
+      "value": "2026-01-28",
+      "content": "28/01/2026",
+      "confidence": 0.984
+     },
+     "subtotal": {
+      "value": "15802.86",
+      "content": "\u00a315,802.86",
+      "confidence": 0.985
+     },
+     "gst": {
+      "value": null,
+      "content": null,
+      "confidence": 0.0
+     },
+     "total": {
+      "value": "15802.86",
+      "content": "\u00a315,802.86",
+      "confidence": 0.984
+     },
+     "po_number": {
+      "value": "PO-49775",
+      "content": "PO-49775",
+      "confidence": 0.783
+     },
+     "currency": {
+      "value": "GBP",
+      "content": "\u00a3",
+      "confidence": 0.984
+     }
+    },
+    "content": "Hollowmere Research Ltd\nInvoice\nInv No: HMR625\nDated: 21/01/2026\nBilled to Tuart Bay Retail Group Pty Ltd\nOrder ref PO-49775\nDue 28/01/2026\nDescription\nQty\nUnit\nAmount\nProfessional services (hr)\n11\n\u00a3249.37\n\u00a32,743.07\nWorkshop facilitation, full day\n\u00a33,431.24\nData review (hr)\n11\n\u00a3233.89\n\u00a32,572.79\nAdvisory retainer, monthly\n\u00a34,006.87\nTravel and disbursements\n\u00a3480.90\nReport preparation\n\u00a32,567.99\nSub Total\n\u00a315,802.86\nInvoice Total GBP\n\u00a315,802.86\nHollowmere Research Ltd | 12 Fenwick Row, Leeds LS1 4AB, United Kingdom"
+   }
+  }
+ ]
+}

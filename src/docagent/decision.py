@@ -30,6 +30,8 @@ class DocumentDecision:
     extraction_status: str
     findings: list[dict] = field(default_factory=list)
     extraction_trace: list[dict] = field(default_factory=list)
+    tier_used: int = 0  # extraction tier whose output was accepted, 0 if none
+    budget: dict | None = None  # per-task cost cap block, added by the runner
 
     def to_dict(self) -> dict:
         return to_jsonable(self)
@@ -39,12 +41,14 @@ def decide_document(extraction: ExtractionResult, matcher: Matcher) -> DocumentD
     trace = to_jsonable(extraction.trace)
     if extraction.status == HUMAN_REVIEW:
         return DocumentDecision(extraction.doc_id, HUMAN_REVIEW, sorted(extraction.reason_codes), None,
-                                SOURCE_EXTRACTION, extraction.status, [], trace)
+                                SOURCE_EXTRACTION, extraction.status, [], trace, extraction.tier_used)
     if extraction.status == ABORTED:
-        return DocumentDecision(extraction.doc_id, None, [], None, SOURCE_NONE, extraction.status, [], trace)
+        return DocumentDecision(extraction.doc_id, None, [], None, SOURCE_NONE, extraction.status, [], trace,
+                                extraction.tier_used)
     if extraction.status != EXTRACTED or extraction.fields is None:
         raise ValueError(f"cannot decide extraction status {extraction.status!r} with fields={extraction.fields!r}")
 
     result = matcher.decide(InvoiceFields.model_validate(extraction.fields))
     return DocumentDecision(extraction.doc_id, result.decision, result.reason_codes, result.matched_ledger_index,
-                            SOURCE_MATCHER, extraction.status, to_jsonable(result.findings), trace)
+                            SOURCE_MATCHER, extraction.status, to_jsonable(result.findings), trace,
+                            extraction.tier_used)
