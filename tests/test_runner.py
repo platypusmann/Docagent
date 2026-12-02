@@ -11,7 +11,6 @@ import pytest
 from types import SimpleNamespace
 
 from docagent.extraction.config import CAP_SWEEP_USD, DEFAULT_CAP_USD
-from docagent.extraction.models import CallUsage
 from docagent.matcher import Matcher
 from docagent.runner import build_cost_model, process_document
 from docagent.schema import LedgerRow
@@ -134,7 +133,10 @@ def test_docintel_error_is_charged_before_it_propagates(tmp_path, pdf):
     seen = []
     with pytest.raises(HttpResponseError):
         ex.extract(PDF, "x", after_call=lambda p, u: seen.append((p.kind, u)))
-    assert seen == [("docintel", CallUsage(pages=1, usage_known=False, outcome="api_error"))]
+    assert len(seen) == 1 and seen[0][0] == "docintel"
+    u = seen[0][1]
+    assert (u.pages, u.usage_known, u.outcome) == (1, False, "api_error")
+    assert u.output == {"error": "HttpResponseError"} and len(u.input_hash) == 64
 
 
 # ------------------------------------------------------------------ cache

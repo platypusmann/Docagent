@@ -22,7 +22,9 @@ from docagent.extraction.config import Settings, critical_fields
 from docagent.extraction.docintel import DocIntel
 from docagent.extraction.llm import (
     LLMCall, LLMClient, LLMHeader, LLMHeaderWithLines, build_messages, estimate_input_tokens, render_page_image,
+    request_input_hash,
 )
+from docagent.hashing import sha256_hex
 from docagent.extraction.models import (
     ABORTED, EXTRACTED, HUMAN_REVIEW, CallUsage, DIExtraction, ExtractionResult, PlannedCall, RunState,
     TraceEntry,
@@ -166,6 +168,29 @@ def validate(parsed: BaseModel | None, line_items: list[LineItem] | None) -> Val
     return v
 
 
+def _call_output(call: LLMCall) -> dict:
+    """What a model call produced, for the audit log."""
+    content = call.parsed.model_dump() if call.parsed is not None else call.raw_content
+    return {"outcome": call.failure or "ok", "finish_reason": call.finish_reason, "content": content,
+            "detail": call.detail, "latency_s": call.latency_s,
+            "tokens": {"input": call.input_tokens, "output": call.output_tokens, "reasoning": call.reasoning_tokens}}
+
+
+def _di_output(di: DIExtraction, entry: TraceEntry) -> dict:
+    """What Document Intelligence produced, for the audit log. The raw result stays in the cache file."""
+    return {
+        "cached": entry.cached,
+        "cache_file": entry.detail,
+        "latency_s": entry.latency_s,
+        "fields": {k: (f.value.isoformat() if hasattr(f.value, "isoformat") else
+                       (None if f.value is None else str(f.value))) for k, f in di.fields.items()},
+        "line_items": [li.model_dump(mode="json") for li in di.line_items],
+        "dropped_lines": di.dropped_lines,
+        "text_chars": len(di.content),
+        "raw_field_names": di.raw_field_names,
+    }
+
+
 # --------------------------------------------------------------------- routing
 
 class Extractor:
@@ -217,11 +242,19 @@ class Extractor:
         stop = self._gate(planned, res)
         if stop is not None:
             return stop
-        call = self.llm.call(deployment, messages, schema, cs.reasoning_effort, cs.max_completion_tokens)
+        input_hash = request_input_hash(messages, schema)
+        try:
+            call = self.llm.call(deployment, messages, schema, cs.reasoning_effort, cs.max_completion_tokens)
+        except Exception as e:
+            # Not an API error the client could report: the request may still have been billed.
+            self._after(planned, CallUsage(usage_known=False, outcome="exception", input_hash=input_hash,
+                                           output={"error": type(e).__name__}))
+            raise
         self.run.charge(call.input_tokens + call.output_tokens)
         # Every call that went out is reported, failed or not, so the guard charges it.
         self._after(planned, CallUsage(call.input_tokens, call.output_tokens, call.reasoning_tokens,
-                                       usage_known=call.usage_known, outcome=call.failure or "ok"))
+                                       usage_known=call.usage_known, outcome=call.failure or "ok",
+                                       input_hash=input_hash, output=_call_output(call)))
         res.trace.append(TraceEntry(
             kind, deployment, call.latency_s, est, call.input_tokens, call.output_tokens, call.reasoning_tokens,
             call.finish_reason, outcome=call.failure or "ok", detail=call.detail,
@@ -256,13 +289,17 @@ class Extractor:
         stop = self._gate(planned, res)
         if stop is not None:
             return stop
+        pdf_hash = sha256_hex(pdf_bytes)
         try:
             di, entry = self.docintel.analyze(pdf_bytes)
-        except Exception:
+        except Exception as e:
             # The request may have been billed. Charge it before the error propagates.
-            self._after(planned, CallUsage(pages=1, usage_known=False, outcome="api_error"))
+            self._after(planned, CallUsage(pages=1, usage_known=False, outcome="api_error", input_hash=pdf_hash,
+                                           output={"error": type(e).__name__}))
             raise
-        self._after(planned, CallUsage(pages=1, from_cache=entry.cached))
+        self._after(planned, CallUsage(pages=1, from_cache=entry.cached, input_hash=pdf_hash,
+                                       output=_di_output(di, entry),
+                                       confidence={k: round(f.confidence, 3) for k, f in di.fields.items()}))
         res.trace.append(entry)
         res.di_confidence = {k: round(f.confidence, 3) for k, f in di.fields.items()}
 

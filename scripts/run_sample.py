@@ -19,11 +19,14 @@ from pathlib import Path
 
 from extract_sample import DEFAULT_LIMIT, HARD_MAX, SOFT_MAX, build_extractor, pick_documents
 
+from docagent import telemetry
+from docagent.audit import AuditLogger, anchors_path, log_path, verify
 from docagent.extraction import config
 from docagent.extraction.models import RunLimits, RunState
+from docagent.hashing import sha256_hex
 from docagent.ledger import read_ledger
 from docagent.matcher import Matcher
-from docagent.runner import process_document
+from docagent.runner import process_document, run_manifest
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -34,6 +37,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--allow-large", action="store_true", help=f"allow up to {HARD_MAX} documents")
     p.add_argument("--cap", default=config.DEFAULT_CAP_USD,
                    help=f"USD per document (sweep points: {', '.join(config.CAP_SWEEP_USD)})")
+    p.add_argument("--audit", action="store_true", help="write a hash-chained audit log and verify it at the end")
+    p.add_argument("--audit-dir", type=Path, default=Path("logs/audit"))
+    p.add_argument("--redact-outputs", action="store_true", help="audit log stores hashes instead of step outputs")
+    p.add_argument("--telemetry", action="store_true", help="send spans and anchors to Application Insights")
     args = p.parse_args(argv)
 
     if args.limit < 1:
@@ -62,16 +69,41 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     run = RunState(RunLimits(max_docs=args.limit))
-    extractor, docintel = build_extractor(run)
-    matcher = Matcher(read_ledger(args.data_dir / "ledger.csv"))  # one run, processed list shared in doc_id order
+    extractor, docintel = build_extractor(run)  # also loads .env
+    ledger_path = args.data_dir / "ledger.csv"
+    matcher = Matcher(read_ledger(ledger_path))  # one run, processed list shared in doc_id order
+    if args.telemetry:
+        print(f"Telemetry: {'on' if telemetry.setup_telemetry() else 'off'}")
 
+    run_id = f"run_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}_{args.split}_cap{cap}"
     out_dir = config.CACHE_DIR / "runs"
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / f"run_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}_{args.split}_cap{cap}.jsonl"
+    out_path = out_dir / f"{run_id}.jsonl"
+
+    audit = None
+    if args.audit:
+        audit = AuditLogger(log_path(run_id, args.audit_dir), run_id, store_outputs=not args.redact_outputs)
+        audit.log("run_start", actor="run_sample", output=run_manifest(extractor.settings, cap, {
+            "run_id": run_id, "split": args.split, "limit": args.limit, "documents": [r["doc_id"] for r in docs],
+            "data_dir": str(args.data_dir), "ledger_sha256": sha256_hex(ledger_path.read_bytes()),
+            "ground_truth_sha256": sha256_hex((args.data_dir / "ground_truth.jsonl").read_bytes()),
+            "telemetry": telemetry.enabled(), "store_outputs": audit.store_outputs,
+        }))
+        print(f"Audit log: {audit.path}")
 
     print(f"Processing {len(docs)} {args.split} documents at cap {cap} USD each: {', '.join(r['doc_id'] for r in docs)}")
     print(f"Run limits: max_docs {run.limits.max_docs}, max_total_tokens {run.limits.max_total_tokens}\n")
 
+    try:
+        return _run(args, docs, matcher, docintel, run, cap, out_path, audit, extractor)
+    finally:
+        if audit is not None:
+            audit.close()  # releases the lock even after an error
+        if args.telemetry:
+            telemetry.flush()
+
+
+def _run(args, docs, matcher, docintel, run, cap, out_path, audit, extractor) -> int:
     decisions = []
     with out_path.open("w", encoding="utf-8") as fh:
         for rec in docs:
@@ -79,10 +111,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"Run stopped: {run.aborted}")
                 break
             try:
-                d = process_document(args.data_dir / rec["file"], rec["doc_id"], matcher, extractor, cap)
+                d = process_document(args.data_dir / rec["file"], rec["doc_id"], matcher, extractor, cap, audit=audit)
             except Exception as e:  # stop on the first error, never loop
                 print(f"ERROR on {rec['doc_id']}: {type(e).__name__}: {e}")
-                print(f"Partial results in {out_path}")
+                print(f"Partial results in {out_path}" + (f", audit log {audit.path} (no run_end)" if audit else ""))
                 return 1
             decisions.append((rec, d))
             b = d.budget
@@ -128,6 +160,19 @@ def main(argv: list[str] | None = None) -> int:
           f"(includes {sum(1 for _, d in decisions for e in d.budget['ledger'] if e['kind'] == 'docintel' and e['allowed'])} "
           f"DI pages at 0.01 even when cached)")
     print(f"  results: {out_path}")
+
+    if audit is not None:
+        audit.log("run_end", actor="run_sample", output={
+            "documents": len(decisions), "decisions": dict(Counter(str(d.decision) for _, d in decisions)),
+            "agree_with_ground_truth": agree, "spent_usd": f"{spent:.10f}", "masked_actions": dict(masked),
+            "results_file": str(out_path)},
+            cost={"spent": spent})
+        telemetry.anchor(audit, "run_end")
+        audit.close()
+        res = verify(audit.path, anchors_path(audit.path))
+        print(f"  audit: {res.summary()}")
+        if not res.ok:
+            return 1
     return 0
 
 

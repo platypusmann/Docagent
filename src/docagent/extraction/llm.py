@@ -157,6 +157,16 @@ def request_text(messages: list[dict], schema: type[BaseModel]) -> tuple[list[st
     return texts, images
 
 
+def request_input_hash(messages: list[dict], schema: type[BaseModel]) -> str:
+    """SHA-256 of the exact request: every text string plus the SHA-256 of each image."""
+    from docagent.hashing import hash_obj, sha256_hex
+
+    texts, _ = request_text(messages, schema)
+    images = [sha256_hex(part["image_url"]["url"]) for m in messages if not isinstance(m["content"], str)
+              for part in m["content"] if part["type"] == "image_url"]
+    return hash_obj({"text": texts, "images": images})
+
+
 def count_request_text_tokens(messages: list[dict], schema: type[BaseModel]) -> tuple[int, int]:
     """(tiktoken count of the request text, number of images)."""
     from docagent.extraction.tokens import count_tokens

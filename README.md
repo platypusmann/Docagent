@@ -42,7 +42,7 @@ flowchart TD
 - [ ] Extraction (in progress: built and unit tested with mocks, first sample run done, not yet evaluated)
 - [x] Ledger matcher (built, tested for exact agreement with the reference rules)
 - [x] Cost cap (per-document guard built and tested)
-- [ ] Audit log
+- [x] Audit log (hash-chained, with anchors and a verifier, see docs/audit-log.md)
 - [ ] Human review queue
 - [ ] Eval harness
 - [ ] Client brief

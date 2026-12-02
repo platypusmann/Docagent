@@ -54,6 +54,10 @@ class CallUsage:
     usage_known: bool = True  # False: the call started but usage never came back
     from_cache: bool = False
     outcome: str = "ok"
+    # For the audit log: what went in (hash), what came out, and any confidence.
+    input_hash: str | None = None
+    output: dict | None = None
+    confidence: dict | float | None = None
 
 
 @dataclass
