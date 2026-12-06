@@ -27,8 +27,17 @@ TRACE = [TraceEntry("docintel", "prebuilt-invoice", cached=True), TraceEntry("ti
 
 
 class ExplodingMatcher:
-    def decide(self, _):
+    """The matcher must never decide an abstained document. Registering it as pending is allowed."""
+
+    def __init__(self):
+        self.pending = []
+
+    def decide(self, *_):
         raise AssertionError("matcher must not be called")
+
+    def register_pending(self, doc_id, best):
+        self.pending.append(doc_id)
+        return {"registered": best is not None, "doc_id": doc_id}
 
 
 def test_extraction_human_review_passes_through_without_matcher():

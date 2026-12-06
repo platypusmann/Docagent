@@ -29,7 +29,8 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 from dataclasses import dataclass, field
-from decimal import Decimal
+from datetime import date
+from decimal import Decimal, InvalidOperation
 from typing import Iterator, Sequence
 
 from rapidfuzz import fuzz, process
@@ -72,6 +73,35 @@ def _cents(x: Decimal) -> int:
     # |a - b| <= 0.01 implies floor(100a) and floor(100b) differ by at most 1,
     # so checking the neighbouring buckets finds every candidate.
     return math.floor(x * 100)
+
+
+def _text(v) -> str | None:
+    return v.strip() if isinstance(v, str) and v.strip() else None
+
+
+def _money(v) -> Decimal | None:
+    try:
+        return Decimal(str(v)) if v is not None else None
+    except InvalidOperation:
+        return None
+
+
+def _day(v) -> date | None:
+    if isinstance(v, date):
+        return v
+    try:
+        return date.fromisoformat(v) if isinstance(v, str) else None
+    except ValueError:
+        return None
+
+
+def _entry_key_matches(inv: InvoiceFields, e: "RunEntry", doc_id: str | None) -> bool:
+    """Spec 5 vendor identity against a run entry. A document never matches its own pending entry."""
+    if e.pending and doc_id is not None and e.doc_id == doc_id:
+        return False
+    if e.vendor_name is None and not (_is_aud(inv) and inv.abn):
+        return False  # only a pending entry can lack a name, and then only an ABN comparison is possible
+    return _same_vendor_key(inv, e.abn, e.vendor_name)
 
 
 # ---------------------------------------------------------------------- results
@@ -141,17 +171,45 @@ class LedgerIndex:
             yield from self.by_cents.get(bucket, ())
 
 
+@dataclass
+class RunEntry:
+    """One invoice seen earlier in this run.
+
+    processed (pending False): decided by the matcher, a hit is a mismatch.
+    pending (pending True): abstained before the matcher, registered from its
+    best-attempt fields. A hit goes to human review. Any field may be None.
+    """
+
+    vendor_name: str | None
+    abn: str | None
+    invoice_number: str | None
+    total: Decimal | None
+    invoice_date: date | None
+    doc_id: str | None = None
+    pending: bool = False
+
+
+PENDING_DETAIL = "pending document"  # every pending hit's finding detail starts with this, then the doc_id
+
+
 class _ProcessedIndex:
+    """Processed and pending invoices of this run, indexed by number and by total."""
+
     def __init__(self) -> None:
-        self.items: list[InvoiceFields] = []
+        self.items: list[RunEntry] = []
         self.by_number: dict[str, list[int]] = defaultdict(list)
         self.by_cents: dict[int, list[int]] = defaultdict(list)
 
-    def add(self, inv: InvoiceFields) -> None:
+    def add(self, inv: InvoiceFields, doc_id: str | None = None) -> None:
+        self.add_entry(RunEntry(inv.vendor_name, inv.abn, inv.invoice_number, inv.total, inv.invoice_date, doc_id))
+
+    def add_entry(self, e: RunEntry) -> None:
         j = len(self.items)
-        self.items.append(inv)
-        self.by_number[normalise_invoice_number(inv.invoice_number)].append(j)
-        self.by_cents[_cents(inv.total)].append(j)
+        self.items.append(e)
+        if e.invoice_number is not None:
+            self.by_number[normalise_invoice_number(e.invoice_number)].append(j)
+        if e.total is not None:
+            self.by_cents[_cents(e.total)].append(j)
 
     def near_total(self, total: Decimal) -> Iterator[int]:
         k = _cents(total)
@@ -168,17 +226,40 @@ class Matcher:
         self.index = ledger if isinstance(ledger, LedgerIndex) else LedgerIndex(ledger)
         self.processed = _ProcessedIndex()
 
-    def record_processed(self, inv: InvoiceFields) -> None:
+    def record_processed(self, inv: InvoiceFields, doc_id: str | None = None) -> None:
         """Add an invoice to this run's processed list without deciding it."""
-        self.processed.add(inv)
+        self.processed.add(inv, doc_id)
 
-    def decide(self, inv: InvoiceFields) -> MatchResult:
-        result = self._decide(inv)
-        self.processed.add(inv)
+    def decide(self, inv: InvoiceFields, doc_id: str | None = None) -> MatchResult:
+        result = self._decide(inv, doc_id)
+        self.processed.add(inv, doc_id)
         return result
 
+    def register_pending(self, doc_id: str, best: dict | None) -> dict:
+        """Register an abstained document's best-attempt fields as pending. Returns what happened.
+
+        Registered only when there is a vendor key (name or ABN) and either an
+        invoice number (duplicate rule 1) or a total and a date (rule 2).
+        Otherwise nothing is registered and the reason is returned for the log.
+        """
+        if not best:
+            return {"registered": False, "doc_id": doc_id, "reason": "no best-attempt fields"}
+        e = RunEntry(_text(best.get("vendor_name")), _text(best.get("abn")), _text(best.get("invoice_number")),
+                     _money(best.get("total")), _day(best.get("invoice_date")), doc_id, pending=True)
+        has_key = e.vendor_name is not None or e.abn is not None
+        usable = e.invoice_number is not None or (e.total is not None and e.invoice_date is not None)
+        out = {"doc_id": doc_id, "source": best.get("source"),
+               "fields": {"vendor_name": e.vendor_name, "abn": e.abn, "invoice_number": e.invoice_number,
+                          "total": to_jsonable(e.total), "invoice_date": to_jsonable(e.invoice_date)}}
+        if not (has_key and usable):
+            return {"registered": False, **out,
+                    "reason": "no vendor name or ABN" if not has_key else "no invoice number, and no total with a date"}
+        self.processed.add_entry(e)
+        return {"registered": True, **out}
+
     # The rule order below follows reference_rules.expected_outcome step by step.
-    def _decide(self, inv: InvoiceFields) -> MatchResult:
+    # Pending entries never exist in the reference, so without them the result is identical.
+    def _decide(self, inv: InvoiceFields, doc_id: str | None = None) -> MatchResult:
         idx = self.index
         findings: list[Finding] = []
         flags: dict[str, str] = {}
@@ -216,10 +297,8 @@ class Matcher:
         # Duplicate rule 1.
         note("duplicate_in_ledger", "duplicate", MISMATCH if len(key_rows) > 1 else MATCH, inv.invoice_number,
              [i for i, _ in key_rows], f"{len(key_rows)} ledger rows with this number and vendor")
-        prev = next((j for j in self.processed.by_number.get(inv_no, ())
-                     if _same_vendor_key(inv, self.processed.items[j].abn, self.processed.items[j].vendor_name)), None)
-        note("duplicate_in_run", "duplicate", MISMATCH if prev is not None else MATCH, inv.invoice_number,
-             None, "no earlier invoice in this run" if prev is None else f"same as processed invoice {prev} in this run")
+        band, detail = self._duplicate_in_run(inv, inv_no, doc_id)
+        note("duplicate_in_run", "duplicate", band, inv.invoice_number, None, detail)
 
         if matched is None:
             known_by_abn = _is_aud(inv) and inv.abn is not None and idx.knows_abn(inv.abn)
@@ -242,11 +321,7 @@ class Matcher:
                 hit = f"ledger row {i} ({r.invoice_number}, {r.invoice_date})"
                 break
         if hit is None:
-            for j in self.processed.near_total(inv.total):
-                p = self.processed.items[j]
-                if self._near(inv, inv_no, p.abn, p.vendor_name, p.invoice_number, p.total, p.invoice_date):
-                    hit = f"processed invoice {j} ({p.invoice_number}, {p.invoice_date})"
-                    break
+            hit = self._near_in_run(inv, inv_no, doc_id)
         note("near_duplicate", "near_duplicate", HUMAN_REVIEW if hit else MATCH, inv.total, None,
              hit or "no same-vendor invoice with this total within 7 days")
 
@@ -254,6 +329,41 @@ class Matcher:
         worst = max((_BAND_RANK[b] for b in flags.values()), default=0)
         decision = {0: MATCH, 1: HUMAN_REVIEW, 2: MISMATCH}[worst]
         return MatchResult(decision, codes, matched[0] if matched else None, findings)
+
+    def _duplicate_in_run(self, inv: InvoiceFields, inv_no: str, doc_id: str | None) -> tuple[str, str]:
+        """Duplicate rule 1 against this run. A processed hit is a mismatch and wins over a pending hit."""
+        items = self.processed.items
+        same = [j for j in self.processed.by_number.get(inv_no, ()) if _entry_key_matches(inv, items[j], doc_id)]
+        prev = next((j for j in same if not items[j].pending), None)
+        if prev is not None:
+            return MISMATCH, f"same as processed invoice {prev} in this run"
+        pend = next((items[j] for j in same if items[j].pending), None)
+        if pend is not None:
+            return HUMAN_REVIEW, (f"{PENDING_DETAIL} {pend.doc_id}: same number and vendor as a document in this run "
+                                  f"that went to human review before matching, so it is not decided yet")
+        return MATCH, "no earlier invoice in this run"
+
+    def _near_in_run(self, inv: InvoiceFields, inv_no: str, doc_id: str | None) -> str | None:
+        """Duplicate rule 2 against this run. Processed entries first, then pending, each in index order."""
+        items = self.processed.items
+        near = [j for j in self.processed.near_total(inv.total) if self._near_entry(inv, inv_no, items[j], doc_id)]
+        p_j = next((j for j in near if not items[j].pending), None)
+        if p_j is not None:
+            return f"processed invoice {p_j} ({items[p_j].invoice_number}, {items[p_j].invoice_date})"
+        q = next((items[j] for j in near if items[j].pending), None)
+        if q is not None:
+            return (f"{PENDING_DETAIL} {q.doc_id} ({q.invoice_number}, {q.invoice_date}), which went to human "
+                    f"review before matching")
+        return None
+
+    def _near_entry(self, inv: InvoiceFields, inv_no: str, e: RunEntry, doc_id: str | None) -> bool:
+        if e.total is None or e.invoice_date is None or e.invoice_number is None:
+            # INTERPRETATION: a pending entry with no invoice number cannot show that the number differs,
+            # so it only takes part in duplicate rule 1, never in rule 2.
+            return False
+        if not _entry_key_matches(inv, e, doc_id):
+            return False
+        return self._near(inv, inv_no, e.abn, e.vendor_name, e.invoice_number, e.total, e.invoice_date)
 
     @staticmethod
     def _near(inv: InvoiceFields, inv_no: str, abn, name, number, total, d) -> bool:

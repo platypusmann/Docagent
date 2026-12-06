@@ -46,7 +46,13 @@ def item(amount, desc="Toner", qty=None, price=None):
     return {"type": "object", "valueObject": obj, "confidence": 0.9}
 
 
-def di_raw(conf=0.97, currency="AUD", lines=None, drop=(), extra=None):
+# Page text that prints the amounts a correct tier2_lines repair returns (LINES in the tests), so the
+# provenance check can find them. The default page text has no amounts at all.
+LINES_PAGE = ("TAX INVOICE\nDESCRIPTION QTY PRICE AMOUNT\nToner 2 $100.00 $200.00\nDelivery $100.00\n"
+              "Sub Total $300.00\nGST $30.00\nTOTAL $330.00")
+
+
+def di_raw(conf=0.97, currency="AUD", lines=None, drop=(), extra=None, content="TAX INVOICE ... page text"):
     fields = {
         "VendorName": s("Wattlebird Office Supplies Pty Ltd", conf),
         "VendorTaxId": s("51 824 753 556", conf),
@@ -63,7 +69,7 @@ def di_raw(conf=0.97, currency="AUD", lines=None, drop=(), extra=None):
     for k in drop:
         fields.pop(k, None)
     fields.update(extra or {})
-    return {"apiVersion": "2024-11-30", "modelId": "prebuilt-invoice", "content": "TAX INVOICE ... page text",
+    return {"apiVersion": "2024-11-30", "modelId": "prebuilt-invoice", "content": content,
             "documents": [{"docType": "invoice", "fields": fields, "confidence": 1.0}]}
 
 
@@ -210,7 +216,7 @@ def test_low_confidence_goes_to_tier2_with_image(tmp_path):
 
 def test_check_4_failure_asks_tier2_for_lines(tmp_path):
     # DI reads lines summing to 250, header says subtotal 300.
-    raw = di_raw(lines=[item(200.0, "Toner", 2, 100.0), item(50.0, "Delivery")])
+    raw = di_raw(lines=[item(200.0, "Toner", 2, 100.0), item(50.0, "Delivery")], content=LINES_PAGE)
     lines = [{"description": "Toner", "quantity": "2", "unit_price": "100.00", "amount": "200.00"},
              {"description": "Delivery", "quantity": None, "unit_price": None, "amount": "100.00"}]
     ex, _, oa = make(tmp_path, [raw], [completion(header()), completion({**header(), "line_items": lines})])

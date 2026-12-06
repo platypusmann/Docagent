@@ -128,11 +128,15 @@ def process_document(
         extraction = extractor.extract(pdf_bytes, task_id, before_call=before_call, after_call=after_call)
 
         fields_hash = hash_obj(extraction.fields) if extraction.fields is not None else None
+        validation_out = {"status": extraction.status, "tier_used": extraction.tier_used, "fields": extraction.fields,
+                          "escalation_reasons": extraction.escalation_reasons,
+                          "internal_checks": extraction.internal_checks,
+                          "lowest_critical_field": extraction.lowest_critical_field}
+        if extraction.line_repair is not None:
+            # tier2_lines provenance check, with the offending values when the repair was rejected.
+            validation_out["line_repair"] = extraction.line_repair
         log.log("validation", task_id=task_id, actor="validator", input_hash=fields_hash,
-                output={"status": extraction.status, "tier_used": extraction.tier_used, "fields": extraction.fields,
-                        "escalation_reasons": extraction.escalation_reasons,
-                        "internal_checks": extraction.internal_checks,
-                        "lowest_critical_field": extraction.lowest_critical_field},
+                output=validation_out,
                 confidence=extraction.min_critical_confidence,
                 decision="human_review" if extraction.status == "human_review" else None,
                 reason_codes=extraction.reason_codes or None)
@@ -146,12 +150,16 @@ def process_document(
                     decision=decision.decision, reason_codes=decision.reason_codes)
 
         b = decision.budget
-        decision_entry = log.log("decision", task_id=task_id, actor="runner", input_hash=fields_hash,
-                output={"source": decision.source, "tier_used": decision.tier_used,
+        decision_out = {"source": decision.source, "tier_used": decision.tier_used,
                         "extraction_status": decision.extraction_status,
                         "matched_ledger_index": decision.matched_ledger_index,
                         "masked_actions": b["masked_actions"], "over_cap": b["over_cap"],
-                        "invariant_violated": b["invariant_violated"]},
+                        "invariant_violated": b["invariant_violated"]}
+        if decision.pending is not None:
+            # Pending registry for an abstention: what was registered, or why nothing was.
+            decision_out["pending_registry"] = decision.pending
+        decision_entry = log.log("decision", task_id=task_id, actor="runner", input_hash=fields_hash,
+                output=decision_out,
                 cost={"cap": b["cap"], "spent": b["spent"], "remaining": b["remaining"]},
                 decision=decision.decision, reason_codes=decision.reason_codes)
 

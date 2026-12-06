@@ -22,8 +22,8 @@ from docagent.matcher import Matcher
 from docagent.replay import POLICIES, REPLAY_IMAGE, Collection, make_policy, run_replay
 from docagent.runner import process_document
 from docagent.schema import LedgerRow
-from test_extraction import ABN, IMAGE, PDF, SETTINGS, FakeClock, FakeDIClient, FakeOpenAI, completion, d, di_raw, \
-    header, item, make, s
+from test_extraction import ABN, IMAGE, LINES_PAGE, PDF, SETTINGS, FakeClock, FakeDIClient, FakeOpenAI, completion, \
+    d, di_raw, header, item, make, s
 
 LINES = [{"description": "Toner", "quantity": "2", "unit_price": "100.00", "amount": "200.00"},
          {"description": "Delivery", "quantity": None, "unit_price": None, "amount": "100.00"}]
@@ -132,7 +132,7 @@ def live_then_replay(tmp_path, di_kwargs, llm, cap):
                           completion(header())], "0.05", ("match", 2)),
     ("tier1 refusal then tier2 parse failure", {}, [completion(None, refusal="no", prompt=900, out=12),
                                                    completion("not json")], "0.05", ("human_review", 0)),
-    ("check 4 to tier2_lines", {"lines": CHECK4_LINES},
+    ("check 4 to tier2_lines", {"lines": CHECK4_LINES, "content": LINES_PAGE},
      [completion(header()), completion({**header(), "line_items": LINES})], "0.05", ("match", 2)),
     ("api error on tier1", {}, [openai.APIConnectionError(request=SimpleNamespace(method="POST", url="https://x",
                                                                                   headers={})),

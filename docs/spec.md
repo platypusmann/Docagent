@@ -84,8 +84,11 @@ Duplicate checks:
 
 1. Two or more ledger rows with the same invoice number and vendor, or an invoice already processed in this run, is a mismatch (duplicate). A single ledger row is the record the invoice is meant to match.
 2. Same vendor, same total, invoice dates within 7 days, different invoice number goes to human review (near_duplicate).
+3. Pending documents. A document that goes to human review before matching (budget_exhausted, low_confidence, missing_required_field, or internal_check_failed found during extraction) is registered as pending for the rest of the run, from its best attempt at vendor name, ABN, invoice number, total and invoice date. The best attempt is the Tier 1 output if Tier 1 parsed, including when Tier 2 was then masked, otherwise the Document Intelligence values. If the best attempt has no vendor name or ABN, or has neither an invoice number nor a total with a date, nothing is registered and the reason is logged. Best-attempt fields are only used for this registry and are never an accepted output. Rules 1 and 2 also check pending documents. A hit on a pending document goes to human review with reason duplicate or near_duplicate, and the finding names the pending document. A hit on a processed invoice stays a mismatch, and wins when both hit. A document never matches its own pending entry. Pending entries stay pending for the whole run, because reviewer resolutions happen after the run. Ground truth has no pending documents, so a run with no abstentions gives exactly the reference result.
 
 Final decision: mismatch if any rule mismatches, else human review if any rule is in the review band, else match.
+
+Note: A separator variant is never treated as a duplicate mismatch. It goes to human review with invoice_number_variant, plus near_duplicate when another row has the same total and vendor within 7 days.
 
 ## 6. Routing
 
@@ -96,6 +99,8 @@ Final decision: mismatch if any rule mismatches, else human review if any rule i
 5. If Tier 2 still fails, go to human review.
 6. Clean fields go to ledger matching.
 7. Before every costed action, BudgetGuard computes worst-case cost (page image tokens and max_completion_tokens included). If the next action is unaffordable, go to human review with budget_exhausted.
+
+Line item repair provenance. When Tier 2 is asked for line items (check 4 failed, or Document Intelligence found no lines), every line amount and every unit price it returns must be printed on the page. Code takes the money-like tokens from the Document Intelligence OCR text, meaning runs of digits and separators that end in a separator and two digits (for example 163.60, 1,115.16, or the misread 1.115.16). Each token is reduced to its own digits, so a match can never straddle two numbers. Each returned value is rounded to cents, reduced to digits, and must equal one of those token digit strings. Quantities are not checked. If any single value fails, the whole repair is rejected. The document keeps the Document Intelligence lines and the Tier 1 header, check 4 still fails, and it goes to human review with internal_check_failed. The rejection and the offending values are recorded in the run record and the audit log.
 
 Confidence routing on critical fields (vendor_name, abn, invoice_number, invoice_date, gst, total), using the lowest Document Intelligence confidence:
 

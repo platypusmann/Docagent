@@ -104,6 +104,11 @@ class ExtractionResult:
     escalation_reasons: list[str] = field(default_factory=list)
     internal_checks: list[dict] = field(default_factory=list)
     trace: list[TraceEntry] = field(default_factory=list)
+    # tier2_lines provenance outcome: kind, status, checked, unverified. None when no line repair was asked for.
+    line_repair: dict | None = None
+    # Best-attempt vendor, ABN, invoice number, total and date (Tier 1 if it parsed, else DI), as strings.
+    # Used only to register an abstained document as pending in the matcher. Never an accepted output.
+    best_attempt: dict | None = None
 
     def to_dict(self) -> dict:
         return to_jsonable(self)

@@ -14,7 +14,7 @@ from docagent.extraction.config import CAP_SWEEP_USD, DEFAULT_CAP_USD
 from docagent.matcher import Matcher
 from docagent.runner import build_cost_model, process_document
 from docagent.schema import LedgerRow
-from test_extraction import PDF, SETTINGS, completion, di_raw, header, item, make
+from test_extraction import LINES_PAGE, PDF, SETTINGS, completion, di_raw, header, item, make
 
 ABN = "51824753556"
 ROW = LedgerRow(vendor="Wattlebird Office Supplies Pty Ltd", abn=ABN, invoice_number="WOS-1001",
@@ -22,12 +22,22 @@ ROW = LedgerRow(vendor="Wattlebird Office Supplies Pty Ltd", abn=ABN, invoice_nu
                 gst=D("30.00"), po_number="PO-50001", status="open")
 LINES = [{"description": "Toner", "quantity": "2", "unit_price": "100.00", "amount": "200.00"},
          {"description": "Delivery", "quantity": None, "unit_price": None, "amount": "100.00"}]
-CHECK4_RAW = dict(lines=[item(200.0, "Toner", 2, 100.0), item(50.0, "Delivery")])  # lines sum to 250, subtotal 300
+# lines sum to 250, subtotal 300. The page prints the true 100.00, so a tier2_lines repair can be verified.
+CHECK4_RAW = dict(lines=[item(200.0, "Toner", 2, 100.0), item(50.0, "Delivery")], content=LINES_PAGE)
 
 
 class ExplodingMatcher:
-    def decide(self, _):
+    """The matcher must never decide an abstained document. Registering it as pending is allowed."""
+
+    def __init__(self):
+        self.pending = []
+
+    def decide(self, *_):
         raise AssertionError("matcher must not be called")
+
+    def register_pending(self, doc_id, best):
+        self.pending.append(doc_id)
+        return {"registered": best is not None, "doc_id": doc_id}
 
 
 @pytest.fixture

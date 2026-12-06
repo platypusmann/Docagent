@@ -16,7 +16,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from datetime import date
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Callable
 
 from pydantic import BaseModel, ValidationError
@@ -171,6 +171,91 @@ def validate(parsed: BaseModel | None, line_items: list[LineItem] | None) -> Val
         return v
     v.checks = internal_checks(v.fields)
     return v
+
+
+# -------------------------------------------------------- line repair provenance
+
+# A maximal run of digits and separators that starts and ends with a digit.
+_OCR_NUMBER = re.compile(r"\d(?:[\d.,']*\d)?")
+# Money-like: ends in a separator and exactly two digits (163.60, 1,115.16, 1.115.16).
+_MONEY_TAIL = re.compile(r"[.,]\d{2}$")
+_CENTS = Decimal("0.01")
+
+REPAIR_ACCEPTED = "accepted"  # every value found in the OCR text and the repaired output validated
+REPAIR_REJECTED = "rejected"  # at least one value not in the OCR text, whole repair discarded
+REPAIR_INVALID = "failed_validation"  # values found, but the repaired output still failed validation
+REPAIR_NO_OUTPUT = "no_output"  # the tier2_lines call failed, nothing to check
+
+
+def ocr_money_digits(text: str) -> set[str]:
+    """Digit strings of the money-like tokens in the DI OCR text.
+
+    Each token is reduced to its digits on its own, so a match can never
+    straddle two numbers. 1.115.16 (an OCR misread of 1,115.16) becomes 111516.
+    """
+    return {re.sub(r"\D", "", t) for t in _OCR_NUMBER.findall(text or "") if _MONEY_TAIL.search(t)}
+
+
+def _value_digits(raw: str) -> str | None:
+    try:
+        q = parse_money(raw).quantize(_CENTS, rounding=ROUND_HALF_UP)
+    except (ValueError, InvalidOperation):
+        return None
+    return re.sub(r"\D", "", format(abs(q), "f"))
+
+
+def unverified_line_values(parsed: LLMHeaderWithLines, ocr_text: str) -> tuple[list[str], int]:
+    """Line amounts and unit prices that do not appear as a money token in the OCR text.
+
+    Quantities are not checked. Returns (offending values, number of values checked).
+    """
+    tokens = ocr_money_digits(ocr_text)
+    bad: list[str] = []
+    checked = 0
+    for i, li in enumerate(parsed.line_items):
+        for name, raw in (("amount", li.amount), ("unit_price", li.unit_price)):
+            if raw is None:
+                continue
+            checked += 1
+            digits = _value_digits(raw)
+            if digits is None or digits not in tokens:
+                bad.append(f"line_items[{i}].{name}={raw}")
+    return bad, checked
+
+
+def _header_only(parsed: LLMHeaderWithLines) -> LLMHeader:
+    return LLMHeader.model_validate({k: v for k, v in parsed.model_dump().items() if k != "line_items"})
+
+
+# ------------------------------------------------------- best attempt (registry)
+
+def _lenient(parse, raw) -> str | None:
+    if raw is None:
+        return None
+    try:
+        return parse(raw).isoformat() if parse is parse_date else str(parse(raw))
+    except ValueError:
+        return None
+
+
+def best_attempt_from_tier1(h: LLMHeader) -> dict:
+    """The fields the pending registry needs, from Tier 1's strings. Never an accepted output."""
+    return {"source": "tier1", "vendor_name": h.vendor_name, "abn": re.sub(r"\s+", "", h.abn) if h.abn else None,
+            "invoice_number": h.invoice_number, "total": _lenient(parse_money, h.total),
+            "invoice_date": _lenient(parse_date, h.invoice_date), "currency": h.currency}
+
+
+def best_attempt_from_di(di: DIExtraction) -> dict:
+    f = di.fields
+
+    def val(name: str):
+        return f[name].value if name in f else None
+
+    abn = val("abn")
+    return {"source": "docintel", "vendor_name": val("vendor_name"),
+            "abn": re.sub(r"\s+", "", str(abn)) if abn is not None else None,
+            "invoice_number": val("invoice_number"), "total": _di_str(val("total")),
+            "invoice_date": _di_str(val("invoice_date")), "currency": val("currency")}
 
 
 def _call_output(call: LLMCall) -> dict:
@@ -397,6 +482,7 @@ class Extractor:
                                        confidence={k: round(f.confidence, 3) for k, f in di.fields.items()}))
         res.trace.append(entry)
         res.di_confidence = {k: round(f.confidence, 3) for k, f in di.fields.items()}
+        res.best_attempt = best_attempt_from_di(di)  # replaced by Tier 1's fields once Tier 1 parses
 
         # di_only: no model calls. DI values go through the same validation.
         if not p.use_models:
@@ -416,6 +502,8 @@ class Extractor:
         if isinstance(t1, ExtractionResult):
             return t1
         v1 = validate(t1.parsed if t1.ok else None, di.line_items)
+        if t1.ok and t1.parsed is not None:
+            res.best_attempt = best_attempt_from_tier1(t1.parsed)
 
         # 3 and 4. Decide whether to escalate.
         self._set_lowest(res, di, v1.currency or di.fields["currency"].value)
@@ -451,11 +539,17 @@ class Extractor:
 
         # 5. Tier 2 with the page image.
         fallback = v1 if (p.fallback_tier1_on_mask and t1.ok and v1.ok and _confidence_only(reasons)) else None
-        return self._tier2(res, di, pdf_bytes, reasons, want_lines, fallback=fallback)
+        return self._tier2(res, di, pdf_bytes, reasons, want_lines, fallback=fallback,
+                           keep=v1 if t1.ok else None)
 
     def _tier2(self, res: ExtractionResult, di: DIExtraction, pdf_bytes: bytes, reasons: list[str],
-               want_lines: bool, fallback: Validation | None = None) -> ExtractionResult:
-        """Tier 2 with the page image. Ask for lines only when check 4 failed or DI found none."""
+               want_lines: bool, fallback: Validation | None = None,
+               keep: Validation | None = None) -> ExtractionResult:
+        """Tier 2 with the page image. Ask for lines only when check 4 failed or DI found none.
+
+        keep is Tier 1's validation (Tier 1 header, DI lines). It is what the
+        document falls back to when a tier2_lines repair is rejected.
+        """
         kind = "tier2_lines" if want_lines else "tier2"
         schema = LLMHeaderWithLines if want_lines else LLMHeader
         messages = build_messages(di, escalation_reasons=reasons or None, image_data_url=self.render_image(pdf_bytes),
@@ -466,12 +560,30 @@ class Extractor:
                 res.escalation_reasons.append("tier2_masked:accepted_tier1")
                 return self._accept(res, fallback, tier=1)
             return t2
+        if want_lines and not (t2.ok and t2.parsed is not None):
+            res.line_repair = {"kind": kind, "status": REPAIR_NO_OUTPUT, "checked": 0, "unverified": []}
+
+        # Provenance: a line repair is only taken if every amount and unit price
+        # it returned is printed on the page (a money token in the DI OCR text).
+        # Otherwise the whole repair is discarded and the document keeps its DI
+        # lines (and Tier 1 header), so check 4 still fails and a person decides.
+        if want_lines and t2.ok and t2.parsed is not None:
+            bad, checked = unverified_line_values(t2.parsed, di.content)
+            res.line_repair = {"kind": kind, "status": REPAIR_REJECTED if bad else REPAIR_ACCEPTED,
+                               "checked": checked, "unverified": bad}
+            if bad:
+                kept = keep if keep is not None else validate(_header_only(t2.parsed), di.line_items)
+                return self._review(res, True, kept,
+                                    f"tier2_lines_rejected:not in the OCR text: {', '.join(bad)}")
+
         # 7. Tier 2 replaces Tier 1, no merge.
         v2 = validate(t2.parsed if t2.ok else None, None if want_lines else di.line_items)
 
         # 6. Accept if Tier 2 validates, even when DI confidence was low.
         if t2.ok and v2.ok:
             return self._accept(res, v2, tier=2)
+        if res.line_repair is not None and res.line_repair["status"] == REPAIR_ACCEPTED:
+            res.line_repair["status"] = REPAIR_INVALID
         return self._review(res, t2.ok, v2, f"tier2_failed:{';'.join(v2.problems()) if t2.ok else t2.failure}")
 
     def _set_lowest(self, res: ExtractionResult, di: DIExtraction, currency: str | None) -> None:

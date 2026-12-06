@@ -30,9 +30,9 @@ Every run with `--audit` writes `logs/audit/<run_id>.jsonl`: one JSON object per
 | `docintel` | Right after the Document Intelligence call is charged | Mapped header fields, line items, per-field confidence, cached or live, cost |
 | `tier1`, `tier2`, `tier2_lines` | Right after the model call is charged, failed calls included | Parsed output or raw text, outcome, finish reason, tokens including reasoning, latency, worst-case and actual cost |
 | `budget_mask` | The moment the cost cap masks an action | The masked action, its worst case against the remaining budget, `budget_exhausted` |
-| `validation` | After extraction | Accepted fields, tier used, why Tier 1 was escalated, the 6 internal check results, lowest critical confidence |
+| `validation` | After extraction | Accepted fields, tier used, why Tier 1 was escalated, the 6 internal check results, lowest critical confidence. When Tier 2 was asked for line items, `output.line_repair` holds the provenance check: status (accepted, rejected, failed_validation or no_output), values checked, and the values not found in the OCR text |
 | `match` | Only if the matcher ran | Every matcher finding (rule, band, invoice value, ledger value, detail) and the matched ledger row |
-| `decision` | End of each document | Final decision, reason codes, which stage decided, spend against cap |
+| `decision` | End of each document | Final decision, reason codes, which stage decided, spend against cap. For a document that went to human review before matching, `output.pending_registry` says whether it was registered as pending, with the best-attempt fields, or why nothing was registered |
 | `run_end` | Once, after the last document | Summary of decisions and total spend |
 | `human_review` | When a reviewer resolves a queued item, usually after `run_end` | Reviewer, action (approve or reject), note, and a pointer (seq and hash) to the original `decision` entry. `actor` is `reviewer:<id>`, `input_hash` is the SHA-256 of the queue item the reviewer saw. See docs/review-queue.md |
 
