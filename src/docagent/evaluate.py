@@ -31,6 +31,7 @@ from docagent.extraction import config
 from docagent.extraction.pipeline import di_header, parse_date, parse_money
 from docagent.extraction.providers import di_from_record
 from docagent.hashing import hash_obj, sha256_hex
+from docagent.matcher import PENDING_DETAIL
 from docagent.reference_rules import HUMAN_REVIEW, MATCH, MISMATCH, REASON_CODES, RUNTIME_ONLY_CODES, \
     normalise_invoice_number
 from docagent.replay import POLICIES, Collection, ReplayRun, make_policy, run_replay
@@ -48,6 +49,11 @@ EVAL_ROOT = Path("data/cache/eval")
 FINAL_DIR = Path("results/test_final")
 FINAL_MARKER = FINAL_DIR / ".test_evaluated.json"
 FINAL_CONFIG = Path("configs/final_eval.json")
+# Which line items each field table scores. Tier 1 never extracts lines, so its line metrics are DI's lines.
+LINES_SOURCE = {"tier1": "DI lines (Tier 1 does not extract lines)", "di": "DI lines",
+                "tier2": "Tier 2 lines when it returned them, else DI lines",
+                "policy": "accepted lines: DI lines unless a tier2_lines repair was accepted"}
+_PENDING_HIT = re.compile(rf"^{PENDING_DETAIL} (\S+?)[:\s]")
 
 
 class Invalid:
@@ -316,6 +322,16 @@ def base_doc(gt: dict, rec: dict) -> dict:
             "default_escalates": rec.get("default_escalates"), "has_both": t1 is not None and t2 is not None}
 
 
+def pending_hits(findings: list[dict]) -> list[tuple[str, str]]:
+    """(rule, pending doc_id) for every duplicate rule that hit a pending entry."""
+    out = []
+    for f in findings:
+        m = _PENDING_HIT.match(f.get("detail") or "")
+        if m and f["band"] != MATCH:
+            out.append((f["rule"], m.group(1)))
+    return out
+
+
 def policy_doc(rd) -> dict:
     """What one replayed document produced under a policy."""
     d, ex = rd.decision, rd.extraction
@@ -337,6 +353,10 @@ def policy_doc(rd) -> dict:
         "approx_calls": sum(not f["exact"] for f in rd.fidelity), "calls": len(rd.fidelity),
         "ratios": [(t["step"], t["actual_input_tokens"] / t["est_input_tokens"]) for t in model_steps
                    if t["est_input_tokens"] and t["actual_input_tokens"]],
+        "line_repair": d.line_repair["status"] if d.line_repair else None,
+        "line_repair_unverified": d.line_repair["unverified"] if d.line_repair else [],
+        "pending_registered": d.pending["registered"] if d.pending else None,
+        "pending_hits": pending_hits(d.findings),
     }
 
 
@@ -389,12 +409,14 @@ def evaluate(collection: Collection, data_dir: Path, split: str, policies: list,
     for src in ("tier1", "tier2", "di"):
         fields[f"{src} (all documents)"] = {
             **field_metrics([(b["exp"], b["got"][src]) for b in base.values()]),
-            "lines": line_metrics([(b["exp_lines"], b["lines"][src]) for b in base.values()])}
+            "lines": line_metrics([(b["exp_lines"], b["lines"][src]) for b in base.values()]),
+            "lines_source": LINES_SOURCE[src]}
     for p in policies:
         pd = pdocs[(p.name, cap, True)]
         fields[f"policy {p.name} (accepted output)"] = {
             **field_metrics([(base[i]["exp"], pd[i]["accepted"]) for i in base]),
-            "lines": line_metrics([(base[i]["exp_lines"], pd[i]["accepted_lines"]) for i in base])}
+            "lines": line_metrics([(base[i]["exp_lines"], pd[i]["accepted_lines"]) for i in base]),
+            "lines_source": LINES_SOURCE["policy"]}
     s["fields"] = fields
 
     # 2. Tier 2 rescue.
@@ -489,8 +511,27 @@ def evaluate(collection: Collection, data_dir: Path, split: str, policies: list,
         "blind_over_cap": {c: sum(x["over_cap"] for x in pdocs[(routed.name, c, False)].values()) for c in caps},
     }
 
+    # 10. tier2_lines repairs and pending duplicate hits, per policy and cap (guard on).
+    repairs = []
+    for (name, c, enforce), pd in pdocs.items():
+        if not enforce:
+            continue
+        hits = [(i, rule, src) for i, x in pd.items() for rule, src in x["pending_hits"]]
+        repairs.append({
+            "cap": c, "policy": name,
+            "tier2_lines_called": sum(x["line_repair"] is not None for x in pd.values()),
+            "repairs": {st: sorted(i for i, x in pd.items() if x["line_repair"] == st)
+                        for st in ("accepted", "rejected", "failed_validation", "no_output")},
+            "pending_registered": sorted(i for i, x in pd.items() if x["pending_registered"] is True),
+            "pending_not_registered": sorted(i for i, x in pd.items() if x["pending_registered"] is False),
+            "pending_duplicate_hits": [f"{i} on {src}" for i, rule, src in hits if rule == "duplicate_in_run"],
+            "pending_near_duplicate_hits": [f"{i} on {src}" for i, rule, src in hits if rule == "near_duplicate"],
+        })
+    s["repairs_and_pending"] = sorted(repairs, key=lambda r: (Decimal(r["cap"]), r["policy"]))
+
     keep = ("decision", "codes", "source", "tier_used", "abstain", "spent", "spent_no_di", "tokens", "latency",
-            "masked", "over_cap", "approx_calls", "calls")
+            "masked", "over_cap", "approx_calls", "calls", "line_repair", "line_repair_unverified",
+            "pending_registered", "pending_hits")
     per_doc = []
     for i, b in base.items():
         per_doc.append({
@@ -547,7 +588,8 @@ def render(s: dict) -> str:
         for f in (*HEADER_FIELDS, "overall"):
             add(f"| {f} | {fmt_rate(m[f]['correct'])} | {fmt_rate(m[f]['precision'])} | {fmt_rate(m[f]['recall'])} |")
         ln = m["lines"]
-        add(f"| line count | {fmt_rate(ln['count_accuracy'])} | amounts {fmt_rate(ln['amount_precision'])} | "
+        label = f"line count, {m['lines_source']}" if m.get("lines_source") else "line count"
+        add(f"| {label} | {fmt_rate(ln['count_accuracy'])} | amounts {fmt_rate(ln['amount_precision'])} | "
             f"amounts {fmt_rate(ln['amount_recall'])} |")
         add("")
     r = s["rescue"]
@@ -637,6 +679,26 @@ def render(s: dict) -> str:
     add(f"Invariant violations: {g['invariant_violations']}. Documents over cap with the guard on: "
         f"{g['documents_over_cap']}. Routed with the guard off (blind), documents over cap: "
         + ", ".join(f"cap {c}: {n}" for c, n in g["blind_over_cap"].items()) + ".")
+    if s.get("repairs_and_pending"):
+        add("")
+        add("## 10. tier2_lines repairs and pending duplicates")
+        add("A repair is accepted only when every line amount and unit price it returned is a money token in the "
+            "DI OCR text. Pending entries are documents that went to human review before the matcher, registered "
+            "from their best-attempt fields. A hit on one sends the later document to human review.")
+        add("")
+        add("| cap | policy | tier2_lines calls | accepted | rejected | failed validation | pending registered | "
+            "not registered | pending duplicate hits | pending near duplicate hits |")
+        add("|---|---|---|---|---|---|---|---|---|---|")
+
+        def ids(xs: list[str]) -> str:
+            return f"{len(xs)} ({', '.join(xs)})" if xs else "0"
+
+        for r in s["repairs_and_pending"]:
+            rp = r["repairs"]
+            add(f"| {r['cap']} | {r['policy']} | {r['tier2_lines_called']} | {ids(rp['accepted'])} | "
+                f"{ids(rp['rejected'])} | {ids(rp['failed_validation'])} | {len(r['pending_registered'])} | "
+                f"{ids(r['pending_not_registered'])} | {ids(r['pending_duplicate_hits'])} | "
+                f"{ids(r['pending_near_duplicate_hits'])} |")
     return "\n".join(out)
 
 

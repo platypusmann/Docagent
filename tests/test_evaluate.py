@@ -253,3 +253,19 @@ def test_dev_run_writes_the_three_outputs(final_paths, dataset, capsys):
     assert {p.name for p in out.iterdir()} == {"summary.md", "summary.json", "per_doc.jsonl"}
     assert len((out / "per_doc.jsonl").read_text().splitlines()) == 3
     assert not ev.FINAL_MARKER.exists()
+    md = (out / "summary.md").read_text()
+    assert "| line count, DI lines (Tier 1 does not extract lines) |" in md
+    assert "## 10. tier2_lines repairs and pending duplicates" in md
+    summary = json.loads((out / "summary.json").read_text())
+    assert {(r["cap"], r["policy"]) for r in summary["repairs_and_pending"]} == {
+        (c, p) for c in ("0.05", "0.02", "0.046") for p in ("routed", "di_only")}
+
+
+def test_pending_hits_are_read_from_findings():
+    findings = [{"rule": "duplicate_in_run", "band": "human_review",
+                 "detail": "pending document doc_0009: same number and vendor as a document in this run"},
+                {"rule": "near_duplicate", "band": "human_review",
+                 "detail": "pending document doc_0004 (WOS-1, 2026-01-01), which went to human review"},
+                {"rule": "duplicate_in_run", "band": "mismatch", "detail": "same as processed invoice 3 in this run"},
+                {"rule": "near_duplicate", "band": "match", "detail": "no same-vendor invoice with this total"}]
+    assert ev.pending_hits(findings) == [("duplicate_in_run", "doc_0009"), ("near_duplicate", "doc_0004")]
