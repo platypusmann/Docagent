@@ -29,6 +29,7 @@ from docagent.generator.vendors import CUSTOMERS
 W, H = A4
 MARGIN = 50
 SYMBOL = {"AUD": "$", "USD": "US$", "GBP": "£", "NZD": "NZ$"}
+EURO = "\u20ac"
 MONTHS = ["January", "February", "March", "April", "May", "June", "July",
           "August", "September", "October", "November", "December"]
 
@@ -40,11 +41,16 @@ def fmt_date(d: date, style: str) -> str:
         return f"{d.day} {MONTHS[d.month - 1][:3]} {d.year}"
     if style == "d_month_y":
         return f"{d.day} {MONTHS[d.month - 1]} {d.year}"
+    if style == "dmy_dot":  # hard profile, EUR invoices
+        return f"{d.day:02d}.{d.month:02d}.{d.year}"
     raise ValueError(style)
 
 
-def fmt_money(x: Decimal, currency: str) -> str:
+def fmt_money(x: Decimal, currency: str, comma_decimal: bool = False) -> str:
     sign = "-" if x < 0 else ""
+    if comma_decimal:  # hard profile, EUR: 1.234,56 EUR sign after
+        digits = f"{abs(x):,.2f}".replace(",", "_").replace(".", ",").replace("_", ".")
+        return f"{sign}{digits} {EURO}"
     return f"{sign}{SYMBOL.get(currency, '')}{abs(x):,.2f}"
 
 
@@ -62,18 +68,41 @@ class _View:
         self.vendor = doc.printed_vendor_name
         self.address = doc.vendor_address
         self.abn = format_abn(f.abn) if f.abn else None
+        # Hard profile extras. Empty for the default profile, so every template draws exactly what it did before.
+        hard = doc.hard or {}
+        self.hard = bool(hard)
+        self.labels: dict[str, str] = hard.get("labels", {})
+        dis = hard.get("distractors", {})
+        self.near_number = [(dis[k]["label"], dis[k]["value"]) for k in
+                            ("customer_account", "job_number", "quote_number", "delivery_docket") if k in dis]
+        self.bank = f"{dis['bank']['label']}: BSB {dis['bank']['bsb']}  Acc {dis['bank']['account']}" \
+            if "bank" in dis else None
+        self.reference = (dis["reference"]["label"], dis["reference"]["value"]) if "reference" in dis else None
+        comma = hard.get("number_format") == "comma_decimal"
+        if hard and f.abn:
+            from docagent.generator.hard import format_abn_style
+
+            self.abn = format_abn_style(f.abn, hard["abn_style"])
         self.customer, self.customer_addr = CUSTOMERS[customer_idx % len(CUSTOMERS)]
         self.number = f.invoice_number
         self.date = fmt_date(f.invoice_date, doc.date_format)
         self.due = fmt_date(f.due_date, doc.date_format) if f.due_date else None
         self.po = f.po_number
         self.cur = f.currency
-        self.m = lambda x: fmt_money(x, f.currency)
+        self.m = lambda x: fmt_money(x, f.currency, comma)
         self.rows = [
             (li.description, _qty(li.quantity),
              self.m(li.unit_price) if li.unit_price is not None else "", self.m(li.amount))
             for li in f.line_items
         ]
+
+    def lab(self, key: str, default: str) -> str:
+        """The printed label for a field: the hard profile's variant, else the template's own."""
+        return self.labels.get(key, default)
+
+    def abn_compact(self) -> str:
+        """Template C prints the ABN without spaces. In the hard profile the chosen style wins."""
+        return self.abn if self.hard else self.abn.replace(" ", "")
 
 
 def _table(c: canvas.Canvas, x: float, y: float, widths: list[float], header: list[str],
@@ -153,15 +182,20 @@ def _template_a(c: canvas.Canvas, v: _View) -> None:
         c.drawString(MARGIN, y, line)
         y -= 12
     if v.abn:
-        c.drawString(MARGIN, y, f"ABN {v.abn}")
-    bx, by = W - MARGIN - 200, H - 160
-    c.rect(bx, by, 200, 90)
-    meta = [("Invoice No.", v.number), ("Date", v.date)]
+        c.drawString(MARGIN, y, f"{v.lab('abn', 'ABN')} {v.abn}")
+        if v.bank:
+            c.drawString(MARGIN, y - 12, v.bank)
+    meta = [(v.lab("invoice_no", "Invoice No."), v.number), *v.near_number, (v.lab("date", "Date"), v.date)]
     if v.due:
-        meta.append(("Due date", v.due))
+        meta.append((v.lab("due", "Due date"), v.due))
     if v.po:
-        meta.append(("PO number", v.po))
-    yy = by + 74
+        meta.append((v.lab("po", "PO number"), v.po))
+    if v.reference:
+        meta.append(v.reference)
+    box_h = max(90, 16 * len(meta) + 26)  # 90 for the default profile's 4 rows or fewer
+    bx, by = W - MARGIN - 200, H - 70 - box_h
+    c.rect(bx, by, 200, box_h)
+    yy = by + box_h - 16
     for label, val in meta:
         c.setFont("Helvetica-Bold", 9)
         c.drawString(bx + 8, yy, label)
@@ -176,9 +210,9 @@ def _template_a(c: canvas.Canvas, v: _View) -> None:
         c.drawString(MARGIN, H - 226 - 12 * i, line)
     y = _table(c, MARGIN, H - 280, [255, 50, 90, 100], ["Description", "Qty", "Unit price", "Amount"],
                v.rows, "Helvetica", 9, grid=False)
-    total_label = f"Total ({v.cur})" if v.foreign else "Total inc GST"
+    total_label = v.lab("total", f"Total ({v.cur})" if v.foreign else "Total inc GST")
     _totals(c, W - MARGIN - 110, W - MARGIN - 4, y - 20,
-            _total_items(v, "Subtotal", "GST", total_label), "Helvetica", 10)
+            _total_items(v, v.lab("subtotal", "Subtotal"), v.lab("gst", "GST"), total_label), "Helvetica", 10)
     c.setFont("Helvetica-Oblique", 8)
     c.drawString(MARGIN, 60, f"All amounts in {v.cur}. Payment by EFT within terms. Thank you for your business.")
 
@@ -190,14 +224,15 @@ def _template_b(c: canvas.Canvas, v: _View) -> None:
     c.setFont("Times-Roman", 9)
     c.drawCentredString(W / 2, H - 75, ", ".join(v.address))
     if v.abn:
-        c.drawCentredString(W / 2, H - 88, f"A.B.N. {v.abn}")
+        abn_line = f"{v.lab('abn', 'A.B.N.')} {v.abn}"
+        c.drawCentredString(W / 2, H - 88, f"{abn_line}     {v.bank}" if v.bank else abn_line)
     c.line(MARGIN, H - 98, W - MARGIN, H - 98)
     c.setFont("Times-Bold", 15)
     c.drawCentredString(W / 2, H - 122, "Invoice" if v.foreign else "Tax Invoice")
-    cols = [("Invoice #", v.number), ("Issue date", v.date)]
+    cols = [(v.lab("invoice_no", "Invoice #"), v.number), (v.lab("date", "Issue date"), v.date)]
     if v.due:
-        cols.append(("Payment due", v.due))
-    cols.append(("Purchase order", v.po or "-"))
+        cols.append((v.lab("due", "Payment due"), v.due))
+    cols.append((v.lab("po", "Purchase order"), v.po or "-"))
     colw = (W - 2 * MARGIN) / len(cols)
     for i, (label, val) in enumerate(cols):
         cx = MARGIN + colw * i + colw / 2
@@ -205,15 +240,20 @@ def _template_b(c: canvas.Canvas, v: _View) -> None:
         c.drawCentredString(cx, H - 150, label)
         c.setFont("Times-Roman", 10)
         c.drawCentredString(cx, H - 164, val)
+    extra = v.near_number + ([v.reference] if v.reference else [])
+    if extra:  # hard profile: distractors on a line just under the invoice number row
+        c.setFont("Times-Roman", 8.5)
+        c.drawString(MARGIN, H - 180, "     ".join(f"{label}: {val}" for label, val in extra))
     c.setFont("Times-Bold", 9)
     c.drawString(MARGIN, H - 195, "Customer:")
     c.setFont("Times-Roman", 9)
     c.drawString(MARGIN + 50, H - 195, f"{v.customer}, {', '.join(v.customer_addr)}")
     y = _table(c, MARGIN, H - 215, [245, 55, 95, 100], ["Item", "Quantity", "Rate", "Line total"],
                v.rows, "Times-Roman", 9.5, grid=True)
-    total_label = f"Amount Due ({v.cur})" if v.foreign else "Total Amount Due"
+    total_label = v.lab("total", f"Amount Due ({v.cur})" if v.foreign else "Total Amount Due")
     _totals(c, W - MARGIN - 110, W - MARGIN - 4, y - 18,
-            _total_items(v, "Amount excl. GST" if not v.foreign else "Subtotal", "GST (10%)", total_label),
+            _total_items(v, v.lab("subtotal", "Amount excl. GST" if not v.foreign else "Subtotal"),
+                         v.lab("gst", "GST (10%)"), total_label),
             "Times-Roman", 10)
 
 
@@ -229,12 +269,17 @@ def _template_c(c: canvas.Canvas, v: _View) -> None:
         c.drawString(MARGIN, y, line)
         y -= 11
     if v.abn:
-        c.drawString(MARGIN, y, f"ABN: {v.abn.replace(' ', '')}")
-    meta = [("Invoice Number", v.number), ("Invoice Date", v.date)]
+        c.drawString(MARGIN, y, f"{v.lab('abn', 'ABN:')} {v.abn_compact()}")
+        if v.bank:
+            c.drawString(MARGIN, y - 11, v.bank)
+    meta = [(v.lab("invoice_no", "Invoice Number"), v.number), *v.near_number,
+            (v.lab("date", "Invoice Date"), v.date)]
     if v.due:
-        meta.append(("Terms / Due", v.due))
+        meta.append((v.lab("due", "Terms / Due"), v.due))
     if v.po:
-        meta.append(("Your Ref (PO)", v.po))
+        meta.append((v.lab("po", "Your Ref (PO)"), v.po))
+    if v.reference:
+        meta.append(v.reference)
     meta.append(("Currency", v.cur))
     c.setFont("Courier", 9)
     y = H - 160
@@ -248,7 +293,8 @@ def _template_c(c: canvas.Canvas, v: _View) -> None:
     y = _table(c, MARGIN, H - 330, [240, 45, 100, 110], ["DESCRIPTION", "QTY", "PRICE", "AMOUNT"],
                v.rows, "Courier", 8.5, grid=False)
     _totals(c, W - MARGIN - 120, W - MARGIN - 4, y - 16,
-            _total_items(v, "Net amount", "GST", f"TOTAL ({v.cur})"), "Courier", 9)
+            _total_items(v, v.lab("subtotal", "Net amount"), v.lab("gst", "GST"), v.lab("total", f"TOTAL ({v.cur})")),
+            "Courier", 9)
 
 
 def _template_d(c: canvas.Canvas, v: _View) -> None:
@@ -261,19 +307,27 @@ def _template_d(c: canvas.Canvas, v: _View) -> None:
     c.setFont("Helvetica", 11)
     c.drawRightString(W - MARGIN, H - 45, "Invoice" if v.foreign else "Tax Invoice")
     c.setFont("Helvetica", 9)
-    c.drawRightString(W - MARGIN, H - 62, f"Inv No: {v.number}")
-    c.drawRightString(W - MARGIN, H - 75, f"Dated: {v.date}")
+    c.drawRightString(W - MARGIN, H - 62, f"{v.lab('invoice_no', 'Inv No')}: {v.number}")
+    c.drawRightString(W - MARGIN, H - 75, f"{v.lab('date', 'Dated')}: {v.date}")
+    if v.near_number:  # hard profile: distractors in the band, left of the invoice number
+        c.setFont("Helvetica", 8)
+        c.drawString(MARGIN, H - 62, "   ".join(f"{label}: {val}" for label, val in v.near_number[:2]))
+        if len(v.near_number) > 2:
+            c.drawString(MARGIN, H - 75, "   ".join(f"{label}: {val}" for label, val in v.near_number[2:]))
     c.setFillColor(colors.black)
     c.setFont("Helvetica", 9)
     line = f"Billed to {v.customer}"
     if v.po:
-        line += f"   |   Order ref {v.po}"
+        line += f"   |   {v.lab('po', 'Order ref')} {v.po}"
     if v.due:
-        line += f"   |   Due {v.due}"
+        line += f"   |   {v.lab('due', 'Due')} {v.due}"
+    if v.reference:
+        line += f"   |   {v.reference[0]} {v.reference[1]}"
     c.drawString(MARGIN, H - 112, line)
     y = _table(c, MARGIN, H - 130, [250, 50, 95, 100], ["Description", "Qty", "Unit", "Amount"],
                v.rows, "Helvetica", 9, grid=False, shade=True)
-    items = _total_items(v, "Sub Total", "Total GST", f"Invoice Total {v.cur}")
+    items = _total_items(v, v.lab("subtotal", "Sub Total"), v.lab("gst", "Total GST"),
+                         v.lab("total", f"Invoice Total {v.cur}"))
     box_h = 18 * len(items) + 12
     c.setFillColor(colors.HexColor("#eef2f7"))
     c.rect(W - MARGIN - 230, y - box_h - 10, 230, box_h, fill=1, stroke=0)
@@ -282,19 +336,24 @@ def _template_d(c: canvas.Canvas, v: _View) -> None:
     c.setFont("Helvetica", 8)
     foot = f"{v.vendor}  |  {', '.join(v.address)}"
     if v.abn:
-        foot += f"  |  ABN {v.abn}"
+        foot += f"  |  {v.lab('abn', 'ABN')} {v.abn}"
     c.drawString(MARGIN, 50, foot)
+    if v.bank:
+        c.drawString(MARGIN, 38, v.bank)
 
 
 TEMPLATE_FUNCS = {"A": _template_a, "B": _template_b, "C": _template_c, "D": _template_d}
 
 
-def render_vector(doc: Doc, customer_idx: int) -> bytes:
+def render_vector(doc: Doc, customer_idx: int, overlay=None) -> bytes:
+    """overlay(canvas) draws on top of the page, used for hard profile stamps and notes."""
     buf = io.BytesIO()
     # invariant=1 drops timestamps and random IDs so the same input gives the same bytes.
     c = canvas.Canvas(buf, pagesize=A4, invariant=1)
     c.setTitle(doc.doc_id)
     TEMPLATE_FUNCS[doc.template](c, _View(doc, customer_idx))
+    if overlay is not None:
+        overlay(c)
     c.showPage()
     c.save()
     return buf.getvalue()
@@ -336,6 +395,12 @@ def render_all(docs: list[Doc], out_dir: Path, rng: random.Random) -> None:
     """Write one PDF per doc. rng only picks presentation details (bill-to customer)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     for d in docs:
+        if d.hard is not None:
+            from docagent.generator.render_hard import render_hard_doc
+
+            data = render_hard_doc(d, customer_idx=rng.randrange(len(CUSTOMERS)))
+            (out_dir / f"{d.doc_id}.pdf").write_bytes(data)
+            continue
         data = render_vector(d, customer_idx=rng.randrange(len(CUSTOMERS)))
         if d.degraded:
             data = degrade(data, d.degrade_params)

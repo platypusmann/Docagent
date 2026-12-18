@@ -131,6 +131,16 @@ Eval reports detection rate per reason code, not just overall F1.
 - Ground truth has the expected fields, the expected decision and the expected reason codes per document.
 - Planted problems include invoice number separator variants (for example WOS 1001 against WOS-1001).
 
+Hard profile (data/synthetic_hard, seed 20261207, generated with --profile hard). A second set of 100 documents where Document Intelligence makes real reading mistakes, so routing and Tier 2 can be tested. The default profile is unchanged and draws exactly the same random numbers as before. Every hard feature uses its own random stream.
+
+- About 25 percent planted anomalies, drawn from the existing planted types in pairs, so each one appears in both dev and test. Plants that are meant to match are not used. Foreign currency stays at about 10 percent, with one page and up to 8 lines per invoice.
+- A severity tag per document. Severity 0 is a clean render (20 percent). Severity 1 is a mild scan, the same as the default degraded setting (30 percent). Severity 2 is a heavy colour scan at 100 to 130 dpi with blur, rotation up to 3 degrees, strong JPEG compression, sensor noise and uneven lighting (30 percent). Severity 3 adds perspective skew, a shadow gradient, a crease line, a band of faded ink, and a rubber stamp or handwriting style note placed near a required field but never over any printed text (20 percent).
+- Templates A to D plus two new layouts, each about 20 percent of the set. Template E is a dense table with small type, narrow columns and no ruling lines. Template F is letter style, with the totals in a side box.
+- Label variants in every template, for example Tax or GST, Amount due or Total, Ref or Invoice No, Issued or Date, and the ABN printed with spaces, dots or neither. When the invoice number is labelled Ref, the PO label never uses Ref and any other reference is labelled Customer reference.
+- Distractor numbers on about 40 percent of documents, tagged in ground truth: a customer account, job, quote or delivery docket number near the invoice number, BSB and account details near the ABN, and a printed reference that is not the PO number. No distractor equals any invoice or PO number in the set.
+- EUR invoices from a fictional vendor print comma decimals (1.234,56) and dates as dd.mm.yyyy.
+- Every document is consistent with its own internal checks unless it is a planted internal check case. Ground truth still assumes perfectly read fields, so every required field stays legible to a person at every severity.
+
 ## 9. Eval modes
 
 1. Matcher eval: ground truth fields go straight into the matcher, with no Document Intelligence or LLM calls. Free, so it runs on 1000 or more generated documents. Per-reason detection rates in the brief come from this mode.

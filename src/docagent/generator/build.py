@@ -48,6 +48,8 @@ class Doc:
     split: str = ""
     outcome: Outcome | None = None
     note: str = ""
+    severity: int | None = None  # hard profile only: 0 clean render to 3 severe scan
+    hard: dict | None = None  # hard profile only: labels, distractors, number format, annotation
 
 
 @dataclass
@@ -113,14 +115,27 @@ class _Numbers:
         return f"PO-{self.po_next}"
 
 
+PROFILES = ("default", "hard")
+
+
 class Builder:
-    def __init__(self, seed: int, n: int) -> None:
+    def __init__(self, seed: int, n: int, profile: str = "default") -> None:
+        if profile not in PROFILES:
+            raise ValueError(f"unknown profile {profile!r}, choose from {', '.join(PROFILES)}")
         self.seed = seed
         self.n = n
+        self.hard = profile == "hard"
         self.rng = random.Random(seed)
         self.vendors, self.unknown = build_vendors(self.rng)
         self.au = [v for v in self.vendors if not v.is_foreign]
         self.foreign = [v for v in self.vendors if v.is_foreign]
+        if self.hard:
+            # The EUR vendor exists only in the hard profile and draws from its own stream.
+            from docagent.generator import hard
+
+            eur = hard.eur_vendor(seed, self.vendors, self.unknown)
+            self.vendors.append(eur)
+            self.foreign = [eur, *self.foreign]
         self.numbers = _Numbers(self.rng)
         self.used_totals: dict[str, list[Decimal]] = {}
         self.used_abns = [v.abn for v in self.vendors + self.unknown if v.abn]
@@ -320,9 +335,15 @@ class Builder:
     def build(self) -> Dataset:
         rng = self.rng
         n = self.n
-        all_plants = ordered_plants()
-        k = min(round(n * PLANT_FRACTION), n)
-        plants = [all_plants[i % len(all_plants)] for i in range(k)]
+        if self.hard:
+            from docagent.generator import hard
+
+            plants = hard.select_plants(self.seed, n)
+            k = len(plants)
+        else:
+            all_plants = ordered_plants()
+            k = min(round(n * PLANT_FRACTION), n)
+            plants = [all_plants[i % len(all_plants)] for i in range(k)]
         dup_plants = [p for p in plants if p.kind == "duplicate"]
         n_clean = n - k
         if dup_plants and n_clean < 1:
@@ -372,6 +393,13 @@ class Builder:
         for d in docs:
             if d.degraded:
                 d.degrade_params = degrade_params(deg_rng)
+        if self.hard:
+            # Severity, template, labels, distractors and annotations, each from its own stream.
+            from docagent.generator import hard
+
+            taken = {x for d in docs for x in (d.fields.invoice_number, d.fields.po_number) if x}
+            taken |= {x for r in self.ledger for x in (r.invoice_number, r.po_number) if x}
+            hard.decorate(docs, self.seed, taken)
 
         rng.shuffle(self.ledger)
         ds = Dataset(self.seed, docs, self.ledger, self.vendors, self.unknown)
@@ -449,5 +477,5 @@ def _compute_ground_truth(ds: Dataset) -> None:
             raise AssertionError(f"{d.doc_id} ({name}): rules gave {got}, plant intended {want}")
 
 
-def generate_dataset(seed: int, n: int) -> Dataset:
-    return Builder(seed, n).build()
+def generate_dataset(seed: int, n: int, profile: str = "default") -> Dataset:
+    return Builder(seed, n, profile).build()

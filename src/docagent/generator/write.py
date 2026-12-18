@@ -34,17 +34,28 @@ def ground_truth_records(ds: Dataset) -> list[dict]:
             "degrade_params": d.degrade_params,
             "duplicate_of": d.duplicate_of.doc_id if d.duplicate_of else None,
         })
+        if d.hard is not None:
+            # Hard profile tags, added after the existing keys. Default records never carry them.
+            out[-1].update({
+                "profile": "hard",
+                "severity": d.severity,
+                "labels": d.hard["labels"],
+                "abn_style": d.hard["abn_style"],
+                "distractors": d.hard["distractors"],
+                "number_format": d.hard["number_format"],
+                "annotation": d.hard["annotation"],
+            })
     return out
 
 
-def generate(seed: int, n: int, out: Path, render: bool = True) -> Dataset:
+def generate(seed: int, n: int, out: Path, render: bool = True, profile: str = "default") -> Dataset:
     """Write ledger, ground truth and manifest, plus PDFs when render is True.
 
     render=False (the --fields-only flag) writes byte-identical ledger, ground
     truth and manifest to a full run with the same seed and n, because nothing
     in those files depends on rendering.
     """
-    ds = generate_dataset(seed, n)
+    ds = generate_dataset(seed, n, profile)
     out.mkdir(parents=True, exist_ok=True)
 
     if render:
@@ -70,5 +81,9 @@ def generate(seed: int, n: int, out: Path, render: bool = True) -> Dataset:
         "splits": dict(sorted(Counter(d.split for d in ds.docs).items())),
         "strata": dict(sorted(Counter(stratum(d.outcome.decision, d.outcome.reason_codes) for d in ds.docs).items())),
     }
+    if profile != "default":
+        from docagent.generator.hard import manifest_extra
+
+        manifest.update(manifest_extra(ds.docs))
     (out / MANIFEST_FILE).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return ds
