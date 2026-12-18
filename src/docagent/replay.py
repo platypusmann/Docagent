@@ -39,13 +39,17 @@ REPLAY_IMAGE = "data:image/jpeg;base64,cmVwbGF5"
 UNLIMITED = RunLimits(max_docs=10**9, max_total_tokens=10**15)
 
 _NOT_VENDOR = tuple(f for f in config.CRITICAL_FIELDS if f != "vendor_name")
+# The default before step 12e: threshold 0.90, no PO rule, no fallback. routed_fallback and
+# routed_vendor_noncritical are variants of that old default and stay pinned to it.
+_OLD = dict(confidence_threshold=0.90, po_critical_when_present=False, fallback_tier1_on_mask=False)
 POLICIES: dict[str, RoutingPolicy] = {
-    "routed": RoutingPolicy(name="routed"),
+    "routed": RoutingPolicy(name="routed"),  # the current default, equal to routed_t70_po
     "tier1_only": RoutingPolicy(name="tier1_only", escalate=False),
     "tier2_only": RoutingPolicy(name="tier2_only", run_tier1=False),
     "di_only": RoutingPolicy(name="di_only", use_models=False),
-    "routed_fallback": RoutingPolicy(name="routed_fallback", fallback_tier1_on_mask=True),
-    "routed_vendor_noncritical": RoutingPolicy(name="routed_vendor_noncritical", critical_fields=_NOT_VENDOR),
+    "routed_fallback": RoutingPolicy(name="routed_fallback", **{**_OLD, "fallback_tier1_on_mask": True}),
+    "routed_vendor_noncritical": RoutingPolicy(name="routed_vendor_noncritical", critical_fields=_NOT_VENDOR, **_OLD),
+    "routed_old_default": RoutingPolicy(name="routed_old_default", **_OLD),
 }
 
 # Router variants (step 12d), evaluation only. Each keeps routed_fallback's behaviour and escalates on any

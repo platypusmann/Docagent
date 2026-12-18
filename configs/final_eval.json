@@ -1,0 +1,43 @@
+{
+ "note": "Frozen at step 12e. Read by python -m docagent.evaluate --final. Do not edit after committing.",
+ "policy": "routed",
+ "policy_equals": "routed_t70_po",
+ "policies": [
+  "routed",
+  "tier1_only",
+  "tier2_only",
+  "di_only",
+  "routed_t90", "routed_old_default"
+ ],
+ "cap": "0.05",
+ "caps": [
+  "0.012",
+  "0.02",
+  "0.036",
+  "0.046"
+ ],
+ "collections": [
+  {
+   "collection_id": "main",
+   "collection": "data/cache/collections/main",
+   "data_dir": "data/synthetic",
+   "collection_git_commit": "80414f3a23d6e4ba5340b5ca5e56f355ca12a554",
+   "collection_git_dirty": false,
+   "ground_truth_sha256": "f29b4df0923a50a91270dac986efce9c3b4f2f7dda7406298c62ece915784eca",
+   "ledger_sha256": "17a42d6f83a3f08b6352d471ab6a198b3d597df0e71aeb7b60bc6be4010d27bc",
+   "prompt_fingerprint": "f0b22416eaef7cee55cc444d3e4990135a543af13c11675b6e155557da1d0738"
+  },
+  {
+   "collection_id": "hard",
+   "collection": "data/cache/collections/hard",
+   "data_dir": "data/synthetic_hard",
+   "collection_git_commit": "031e785778f105056cbe43e7687a70cc623411ff",
+   "collection_git_dirty": false,
+   "ground_truth_sha256": "9f1c36478385aa6b2a6b67aa277611691c1f420b262fdf32375a3257fdba6adb",
+   "ledger_sha256": "57940e8f85c7ebb967e9f70e064f87e5a0af3f0ba3e55757bb40886913cefc80",
+   "prompt_fingerprint": "f0b22416eaef7cee55cc444d3e4990135a543af13c11675b6e155557da1d0738"
+  }
+ ],
+ "git_commit": null,
+ "git_commit_note": "Filled at run time: --final records HEAD in summary.json and the marker, and refuses a dirty tree or a config that differs from its committed version."
+}

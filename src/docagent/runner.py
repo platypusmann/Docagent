@@ -249,6 +249,8 @@ def run_manifest(settings: Settings, cap_usd: Decimal | str, extra: dict | None 
                         "docintel": config.DOCINTEL_MODEL},
         "routing": {
             "confidence_threshold": config.CONFIDENCE_THRESHOLD,
+            "po_critical_when_present": config.PO_CRITICAL_WHEN_PRESENT,
+            "fallback_tier1_on_mask": config.FALLBACK_TIER1_ON_MASK,
             "very_low_confidence": config.VERY_LOW_CONFIDENCE,
             "critical_fields": list(config.CRITICAL_FIELDS),
             "aud_only_critical": list(config.AUD_ONLY_CRITICAL),

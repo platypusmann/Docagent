@@ -20,6 +20,7 @@ import json
 import math
 import re
 import statistics
+import subprocess
 import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -36,7 +37,7 @@ from docagent.matcher import PENDING_DETAIL
 from docagent.reference_rules import HUMAN_REVIEW, MATCH, MISMATCH, REASON_CODES, RUNTIME_ONLY_CODES, \
     normalise_invoice_number
 from docagent.replay import POLICIES, Collection, ReplayRun, make_policy, run_replay
-from docagent.runner import _git_state
+from docagent.runner import ROOT
 
 HEADER_FIELDS = ("vendor_name", "abn", "invoice_number", "invoice_date", "due_date", "currency",
                  "subtotal", "gst", "total", "po_number")
@@ -795,6 +796,92 @@ def final_marker(collection_id: str) -> Path:
     return final_dir(collection_id) / MARKER_NAME
 
 
+FINAL_KEYS = ("policy", "policies", "cap", "caps", "collections")
+COLLECTION_KEYS = ("collection_id", "collection", "data_dir", "collection_git_commit", "ground_truth_sha256")
+RESULTS_PREFIX = "results/test_final/"  # final outputs, the only untracked paths a final run may find
+
+
+def dirty_paths(porcelain: str) -> list[str]:
+    """Changed or untracked paths from git status --porcelain, except the final run outputs themselves."""
+    out = []
+    for line in porcelain.splitlines():
+        path = line[3:].strip().strip('"')
+        if " -> " in path:
+            path = path.split(" -> ", 1)[1]
+        if path and not path.replace("\\", "/").startswith(RESULTS_PREFIX):
+            out.append(path)
+    return out
+
+
+def _git(*args: str) -> subprocess.CompletedProcess:
+    # --no-optional-locks: read-only, never refreshes or locks the index.
+    return subprocess.run(["git", "--no-optional-locks", *args], cwd=ROOT, capture_output=True, timeout=30)
+
+
+def final_git_state(config_path: Path) -> dict:
+    """HEAD commit, dirty paths (final outputs excluded) and whether the config file equals its committed version."""
+    head = _git("rev-parse", "HEAD")
+    status = _git("status", "--porcelain", "--untracked-files=all")
+    if head.returncode != 0 or status.returncode != 0:
+        return {"commit": None, "dirty": ["(git status failed)"], "config_committed": False}
+    try:
+        rel = Path(config_path).resolve().relative_to(ROOT).as_posix()
+    except ValueError:
+        return {"commit": head.stdout.decode().strip(), "dirty": dirty_paths(status.stdout.decode()),
+                "config_committed": False}
+    committed = _git("show", f"HEAD:{rel}")
+    same = committed.returncode == 0 and committed.stdout == Path(config_path).read_bytes()
+    return {"commit": head.stdout.decode().strip(), "dirty": dirty_paths(status.stdout.decode()),
+            "config_committed": same}
+
+
+def load_final_config(path: Path) -> dict:
+    cfg = json.loads(Path(path).read_text(encoding="utf-8"))
+    missing = [k for k in FINAL_KEYS if k not in cfg]
+    if missing:
+        raise ValueError(f"{path} is missing {', '.join(missing)}")
+    if cfg["policy"] not in cfg["policies"]:
+        raise ValueError(f"{path}: policy {cfg['policy']!r} is not in policies")
+    for c in cfg["collections"]:
+        gaps = [k for k in COLLECTION_KEYS if not c.get(k)]
+        if gaps:
+            raise ValueError(f"{path}: a collection entry is missing {', '.join(gaps)}")
+    return cfg
+
+
+def check_final_run(args: argparse.Namespace, cid: str) -> str | None:
+    """The frozen config, the collection it pins and the git state. Returns the refusal or None."""
+    try:
+        cfg = load_final_config(FINAL_CONFIG)
+    except ValueError as e:  # includes a JSON decode error
+        return str(e)
+    entry = next((c for c in cfg["collections"] if c["collection_id"] == cid), None)
+    if entry is None:
+        return f"collection {cid} is not one of the collections frozen in {FINAL_CONFIG}."
+    if args.data_dir is not None and Path(args.data_dir) != Path(entry["data_dir"]):
+        return f"--data-dir {args.data_dir} differs from {entry['data_dir']} frozen for collection {cid}."
+    manifest = json.loads((Path(args.collection) / "manifest.json").read_text(encoding="utf-8"))
+    if (manifest.get("git") or {}).get("commit") != entry["collection_git_commit"]:
+        return f"collection {cid} was not recorded at the commit frozen in {FINAL_CONFIG}."
+    gt = Path(entry["data_dir"]) / "ground_truth.jsonl"
+    if manifest.get("ground_truth_sha256") != entry["ground_truth_sha256"] or not gt.exists() \
+            or sha256_hex(gt.read_bytes()) != entry["ground_truth_sha256"]:
+        return f"ground truth for collection {cid} differs from the hash frozen in {FINAL_CONFIG}."
+    equals = cfg.get("policy_equals")
+    if equals:
+        a, b = POLICIES[cfg["policy"]].to_dict(), POLICIES[equals].to_dict()
+        a.pop("name"), b.pop("name")
+        if a != b:
+            return f"policy {cfg['policy']} no longer equals {equals}, the routing config changed after freezing."
+    git = final_git_state(FINAL_CONFIG)
+    if git["dirty"]:
+        return (f"the working tree is not clean ({', '.join(git['dirty'][:5])}). Commit first, the final run "
+                f"is made from a committed tree only.")
+    if not git["config_committed"]:
+        return f"{FINAL_CONFIG} differs from its committed version, or is not committed. Commit it first."
+    return None
+
+
 def check_split_args(args: argparse.Namespace) -> str | None:
     """Every test split refusal, checked before anything is replayed. Returns the refusal or None."""
     if args.split == "all":
@@ -830,13 +917,14 @@ def check_split_args(args: argparse.Namespace) -> str | None:
     if not FINAL_CONFIG.exists():
         return (f"{FINAL_CONFIG} not found. The final run reads its policies and caps from that file "
                 f"(written at step 12), never from the command line.")
-    return None
+    return check_final_run(args, cid)
 
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Evaluate policies and caps by replaying a collection offline.")
     p.add_argument("--collection", type=Path, required=True)
-    p.add_argument("--data-dir", type=Path, default=Path("data/synthetic"))
+    p.add_argument("--data-dir", type=Path, default=None,
+                   help="default data/synthetic, or the data dir frozen for the collection with --final")
     p.add_argument("--split", default="dev")
     p.add_argument("--policies", default=None, help=f"comma list or all: {', '.join(POLICIES)}")
     p.add_argument("--caps", default=None, help=f"comma list for the sweep, default {','.join(config.CAP_SWEEP_USD)}")
@@ -851,13 +939,17 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Refused: {refusal}")
         return 2
 
-    config_hash = None
+    config_hash = git_final = None
+    data_dir = args.data_dir or Path("data/synthetic")
     if args.final:
         raw = FINAL_CONFIG.read_bytes()
         cfg, config_hash = json.loads(raw), sha256_hex(raw)
         names, caps, cap = cfg["policies"], [str(c) for c in cfg["caps"]], str(cfg["cap"])
         threshold, critical = cfg.get("threshold"), cfg.get("critical_fields")
-        out_dir = final_dir(collection_id_of(args.collection))
+        cid = collection_id_of(args.collection)
+        out_dir = final_dir(cid)
+        data_dir = Path(next(c for c in cfg["collections"] if c["collection_id"] == cid)["data_dir"])
+        git_final = final_git_state(FINAL_CONFIG)  # the commit the config leaves open, filled here
     else:
         names = list(POLICIES) if args.policies in (None, "all") else [n.strip() for n in args.policies.split(",")]
         caps = list(config.CAP_SWEEP_USD) if args.caps in (None, "sweep") else [c.strip() for c in args.caps.split(",")]
@@ -878,8 +970,13 @@ def main(argv: list[str] | None = None) -> int:
     if out_dir is None:
         out_dir = EVAL_ROOT / (args.out or f"{collection.collection_id}_{args.split}")
 
-    summary, per_doc = evaluate(collection, args.data_dir, args.split, policies, cap, caps)
+    summary, per_doc = evaluate(collection, data_dir, args.split, policies, cap, caps)
     summary["config_hash"] = config_hash or hash_obj({"policies": summary["policies"], "cap": cap, "caps": caps})
+    run_time = datetime.now(timezone.utc).isoformat()
+    if args.final:
+        summary["final_run"] = {"time": run_time, "git_commit": git_final["commit"], "config_hash": config_hash,
+                                "config": str(FINAL_CONFIG), "collection": collection.collection_id,
+                                "data_dir": str(data_dir)}
     out_dir.mkdir(parents=True, exist_ok=True)
     md = render(summary)
     (out_dir / "summary.md").write_text(md + "\n", encoding="utf-8")
@@ -888,13 +985,11 @@ def main(argv: list[str] | None = None) -> int:
         for row in per_doc:
             fh.write(json.dumps(_j(row)) + "\n")
     if args.final:
-        git = _git_state()
         marker = final_marker(collection.collection_id)
         marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(json.dumps({"time": datetime.now(timezone.utc).isoformat(),
-                                            "git_commit": git.get("commit"), "git_dirty": git.get("dirty"),
-                                            "config_hash": config_hash, "collection": collection.collection_id},
-                                           indent=1) + "\n", encoding="utf-8")
+        marker.write_text(json.dumps({"time": run_time, "git_commit": git_final["commit"], "git_dirty": False,
+                                      "config_hash": config_hash, "config": str(FINAL_CONFIG),
+                                      "collection": collection.collection_id}, indent=1) + "\n", encoding="utf-8")
     print(md)
     print(f"\nWrote {out_dir / 'summary.md'}, summary.json and per_doc.jsonl")
     return 0

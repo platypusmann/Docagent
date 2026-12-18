@@ -316,7 +316,8 @@ def test_before_call_blocking_docintel_makes_no_calls(tmp_path):
 
 def test_before_call_sees_tier2_with_image_tokens(tmp_path):
     seen = []
-    ex, _, oa = make(tmp_path, [di_raw(conf=0.5)], [completion(header())],
+    # GST 35.00 fails a check, so the blocked Tier 2 is not a confidence-only fallback.
+    ex, _, oa = make(tmp_path, [di_raw(conf=0.5)], [completion(header(gst="35.00"))],
                      before_call=lambda p: seen.append(p) or p.kind != "tier2")
     res = ex.extract(PDF)
     assert res.reason_codes == ["budget_exhausted"] and len(oa.requests) == 1

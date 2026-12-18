@@ -78,7 +78,8 @@ def test_document_produces_every_step_and_costs_add_up(tmp_path, pdf):
 
 
 def test_masked_tier2_is_logged_when_it_happens(tmp_path, pdf):
-    d, path = run_doc(tmp_path, pdf, cap="0.02", llm=[completion(header())])
+    # GST 35.00 fails a check, so the masked Tier 2 is not a confidence-only fallback.
+    d, path = run_doc(tmp_path, pdf, cap="0.02", llm=[completion(header(gst="35.00"))])
     es = entries(path)
     assert [e["step"] for e in es] == ["doc_received", "docintel", "tier1", "budget_mask", "validation", "decision"]
     mask = es[3]
@@ -125,7 +126,8 @@ def test_run_manifest_has_what_is_needed_to_reproduce():
     for key in ("spec_sha256", "prompt_fingerprint", "calibration_matches", "pricing", "cap_usd", "routing",
                 "matching", "deployments", "python", "packages", "git"):
         assert key in m, key
-    assert m["calibration_matches"] is True and m["routing"]["confidence_threshold"] == 0.9
+    assert m["calibration_matches"] is True and m["routing"]["confidence_threshold"] == 0.7
+    assert m["routing"]["po_critical_when_present"] is True and m["routing"]["fallback_tier1_on_mask"] is True
     assert m["packages"]["tiktoken"] and len(m["git"]["commit"] or "x" * 40) == 40
     json.dumps(m, default=str)
 

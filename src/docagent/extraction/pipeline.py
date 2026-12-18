@@ -301,7 +301,10 @@ EVALUATION_SECOND_READ = "evaluation_second_read"
 class RoutingPolicy:
     """How a document is routed. Config, not code: every policy runs the same Extractor code.
 
-    The default is the spec section 6 behaviour (routed). The other values
+    The default is the spec section 6 behaviour (routed): escalate on any
+    internal check or parse failure, or when the lowest critical DI confidence
+    is under 0.70, with po_number critical when DI returned one, and accept
+    Tier 1 when Tier 2 is masked for confidence reasons only. The other values
     exist for the evaluation, see docagent.replay.POLICIES.
     """
 
@@ -309,18 +312,18 @@ class RoutingPolicy:
     use_models: bool = True  # False: di_only, DI values go straight into the schema
     run_tier1: bool = True  # False: tier2_only
     escalate: bool = True  # False: tier1_only, never call Tier 2
-    # routed_fallback. INTERPRETATION: when the cap masks Tier 2 and Tier 1
-    # passed validation with low DI confidence as the only escalation reason,
-    # accept Tier 1 instead of sending the document to human review.
-    fallback_tier1_on_mask: bool = False
+    # INTERPRETATION (default since step 12e): when the cap masks Tier 2 and
+    # Tier 1 passed validation with low DI confidence as the only escalation
+    # reason, accept Tier 1 instead of sending the document to human review.
+    fallback_tier1_on_mask: bool = config.FALLBACK_TIER1_ON_MASK
     # Collection only: make the Tier 2 call even when the policy would not
     # escalate, so it is on record for replay. The returned result stays the
     # routed one (Tier 1 accepted).
     always_tier2: bool = False
     confidence_threshold: float = config.CONFIDENCE_THRESHOLD
     critical_fields: tuple[str, ...] = config.CRITICAL_FIELDS
-    # Evaluation variant: po_number counts as a critical field only when DI returned a PO value.
-    po_critical_when_present: bool = False
+    # po_number counts as a critical field only when DI returned a PO value (default since step 12e).
+    po_critical_when_present: bool = config.PO_CRITICAL_WHEN_PRESENT
 
     def critical_for(self, currency: str | None) -> tuple[str, ...]:
         """The policy's critical fields, minus ABN and GST for non-AUD invoices (spec 6)."""

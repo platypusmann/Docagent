@@ -211,7 +211,8 @@ def test_tier2_masked_registers_tier1_fields_and_catches_the_later_copy(tmp_path
     pdf = tmp_path / "invoice.pdf"
     pdf.write_bytes(PDF)
     m = Matcher([ROW.model_copy(update={"po_number": "PO-50001"})])  # the fake invoice prints PO-50001
-    ex, _, _ = make(tmp_path / "a", [di_raw(conf=0.5)], [completion(header())])
+    # Tier 1 GST 35.00 fails a check, so the masked Tier 2 sends doc_a to review (no confidence-only fallback).
+    ex, _, _ = make(tmp_path / "a", [di_raw(conf=0.5)], [completion(header(gst="35.00"))])
     first = process_document(pdf, "doc_a", m, ex, "0.02")
     assert first.reason_codes == ["budget_exhausted"] and first.budget["masked_actions"] == ["tier2"]
     assert first.pending["registered"] is True and first.pending["source"] == "tier1"

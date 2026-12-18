@@ -83,7 +83,8 @@ Records keep key insertion order. DI field order feeds the prompt text, so sorti
 
 | Policy | Behaviour |
 |---|---|
-| `routed` | The spec behaviour, and the default |
+| `routed` | The spec behaviour, and the default. Since step 12e equal to `routed_t70_po` |
+| `routed_old_default` | The default before step 12e, exactly: threshold 0.90, no PO rule, no fallback. `routed_fallback` and `routed_vendor_noncritical` stay variants of it. `routed_t90` differs from it at caps where the fallback applies (0.012 and 0.02 on both dev sets) |
 | `tier1_only` | Tier 1 always runs, never escalates. Low DI confidence alone is accepted, a validation failure goes to human review |
 | `tier2_only` | Skips Tier 1 and runs Tier 2 with the page image on every document, with no escalation reasons. Lines are requested only when DI found none |
 | `di_only` | No model calls. DI values are mapped straight into the LLM string schema and go through the same `validate()` and the matcher. INTERPRETATION: DI confidence is ignored, as in tier1_only |
@@ -140,7 +141,9 @@ A value that is present but cannot be parsed counts as wrong. A missing GST on a
 - Each collection gets its own single final run. The folder and marker are keyed by the collection id from its manifest: `results/test_final/<collection_id>/` and `results/test_final/<collection_id>/.test_evaluated.json`.
 - `--split test` is refused unless `--final` is passed, the collection has a manifest with a collection id, that collection's folder is new or empty, and its marker does not exist.
 - A successful final run writes the marker with the time, git commit, config hash and collection id. A second final run on the same collection is refused. A marker for another collection does not block it.
-- The final run takes its policies and caps from `configs/final_eval.json` only. Setting `--policies`, `--caps`, `--cap`, `--threshold`, `--critical-fields` or `--out` with `--final` is refused. The file holds `policies`, `caps`, `cap` and optionally `threshold` and `critical_fields`.
+- The final run takes its policies and caps from `configs/final_eval.json` only. Setting `--policies`, `--caps`, `--cap`, `--threshold`, `--critical-fields` or `--out` with `--final` is refused. The file holds `policy` (the policy under test), `policy_equals` (the variant it must still equal), `policies`, `cap`, `caps`, and `collections`: for each, its collection id, folder, data dir, the commit it was recorded at and its ground truth hash. `--data-dir` may be left out and is then taken from the config, and a different one is refused.
+- A final run is refused when the working tree is dirty (the final outputs under `results/test_final/` excepted), when `configs/final_eval.json` differs from its committed version, when the collection is not one the config freezes, when its recorded commit or ground truth hash differs, or when the policy no longer equals `policy_equals`.
+- The config's `git_commit` is left empty on purpose. The run fills it in: summary.json (`final_run`) and the marker record the HEAD commit, the config hash, the time and the data dir.
 - `--split all` is refused. `--final` with dev is refused.
 - The collector never compares anything with ground truth.
 

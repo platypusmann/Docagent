@@ -35,7 +35,7 @@ LEDGER = [
 # (task, cap, DI confidence, invoice number, invoice date) -> expected decision
 DOCS = [
     ("doc_a", "0.05", 0.97, "WOS-1001", "2026-03-09"),  # match
-    ("doc_b", "0.02", 0.50, "WOS-1001", "2026-03-09"),  # needs Tier 2, cap too low: budget_exhausted
+    ("doc_b", "0.02", 0.50, "WOS-1001", "2026-03-09"),  # Tier 1 fails a check, Tier 2 masked: budget_exhausted
     ("doc_c", "0.05", 0.97, "WOS-1002", "2026-03-20"),  # mismatch, po_mismatch
     ("doc_d", "0.05", 0.97, "WOS-1003", "2026-04-02"),  # human_review, po_mismatch
 ]
@@ -51,7 +51,9 @@ def build_run(tmp_path: Path, enqueue_mismatch: bool = False):
         for task, cap, conf, number, when in DOCS:
             due = {"2026-03-09": "2026-03-23", "2026-03-20": "2026-04-03", "2026-04-02": "2026-04-16"}[when]
             h = header(invoice_number=number, invoice_date=when, due_date=due)
-            ex, _, _ = make(tmp_path / task, [di_raw(conf=conf)], [completion(h), completion(h)])
+            # doc_b: Tier 1 GST 35.00 fails a check, so its masked Tier 2 is not a confidence-only fallback.
+            t1 = header(invoice_number=number, invoice_date=when, due_date=due, gst="35.00") if task == "doc_b" else h
+            ex, _, _ = make(tmp_path / task, [di_raw(conf=conf)], [completion(t1), completion(h)])
             pdf = tmp_path / f"{task}.pdf"
             pdf.write_bytes(PDF + task.encode())
             decisions[task] = process_document(pdf, task, matcher, ex, cap, audit=log, queue=q)

@@ -127,7 +127,10 @@ def live_then_replay(tmp_path, di_kwargs, llm, cap):
 @pytest.mark.parametrize("name, di_kwargs, llm, cap, expect", [
     ("clean tier1", {}, [completion(header())], "0.05", ("match", 1)),
     ("low confidence to tier2", {"conf": 0.5}, [completion(header()), completion(header())], "0.05", ("match", 2)),
-    ("masked tier2", {"conf": 0.5}, [completion(header())], "0.02", ("human_review", 0)),
+    # Default since step 12e: a Tier 2 masked for confidence reasons only falls back to Tier 1.
+    ("masked tier2, confidence only, fallback", {"conf": 0.5}, [completion(header())], "0.02", ("match", 1)),
+    ("masked tier2 after a failed check", {"conf": 0.5}, [completion(header(gst="35.00"))], "0.02",
+     ("human_review", 0)),
     ("failed tier1", {}, [completion(None, finish="length", prompt=1100, out=800, reasoning=800),
                           completion(header())], "0.05", ("match", 2)),
     ("tier1 refusal then tier2 parse failure", {}, [completion(None, refusal="no", prompt=900, out=12),
@@ -146,7 +149,8 @@ def test_replay_reproduces_the_live_pipeline_exactly(tmp_path, name, di_kwargs, 
 
 
 def test_masked_tier2_replay_keeps_spend_and_mask(tmp_path):
-    live, again, _ = live_then_replay(tmp_path, {"conf": 0.5}, [completion(header())], "0.02")
+    # GST 35.00 fails checks 1 and 2, so the escalation is not confidence only and the mask goes to review.
+    live, again, _ = live_then_replay(tmp_path, {"conf": 0.5}, [completion(header(gst="35.00"))], "0.02")
     assert again.budget["masked_actions"] == ["tier2"] and again.reason_codes == ["budget_exhausted"]
     assert again.budget["spent"] == live.budget["spent"]
 
@@ -381,7 +385,11 @@ BUDGET = ("human_review", ["budget_exhausted"], 0)
     ("tier2_only", "0.05", {"doc_0001": MATCH2, "doc_0002": MATCH2, "doc_0003": MATCH2, "doc_0004": MATCH2}),
     ("di_only", "0.05", {"doc_0001": ("match", [], 0), "doc_0002": ("match", [], 0), "doc_0003": ("match", [], 0),
                          "doc_0004": ("match", [], 0)}),
-    ("routed", "0.02", {"doc_0001": MATCH1, "doc_0002": BUDGET, "doc_0003": BUDGET, "doc_0004": BUDGET}),
+    # routed is the default since step 12e (threshold 0.70, PO rule, fallback): confidence-only masks fall back.
+    ("routed", "0.02", {"doc_0001": MATCH1, "doc_0002": MATCH1, "doc_0003": BUDGET, "doc_0004": MATCH1}),
+    ("routed_old_default", "0.02", {"doc_0001": MATCH1, "doc_0002": BUDGET, "doc_0003": BUDGET, "doc_0004": BUDGET}),
+    ("routed_old_default", "0.05", {"doc_0001": MATCH1, "doc_0002": MATCH2, "doc_0003": MATCH2,
+                                    "doc_0004": MATCH2}),
     ("routed_fallback", "0.02", {"doc_0001": MATCH1, "doc_0002": MATCH1, "doc_0003": BUDGET, "doc_0004": MATCH1}),
     ("routed_fallback", "0.05", {"doc_0001": MATCH1, "doc_0002": MATCH2, "doc_0003": MATCH2, "doc_0004": MATCH2}),
     ("routed_vendor_noncritical", "0.05", {"doc_0001": MATCH1, "doc_0002": MATCH2, "doc_0003": MATCH2,
@@ -443,6 +451,6 @@ def test_replay_refuses_a_changed_pdf(policy_collection):
 
 def test_all_policies_are_listed():
     assert list(POLICIES) == ["routed", "tier1_only", "tier2_only", "di_only", "routed_fallback",
-                              "routed_vendor_noncritical",
+                              "routed_vendor_noncritical", "routed_old_default",
                               "routed_t90", "routed_t90_po", "routed_t80", "routed_t80_po",
                               "routed_t70", "routed_t70_po", "routed_t60", "routed_t60_po"]

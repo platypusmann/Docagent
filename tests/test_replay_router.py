@@ -71,9 +71,15 @@ def test_router_variants_are_named_and_configured():
         assert p.fallback_tier1_on_mask and p.escalate and p.run_tier1 and p.use_models
         assert p.confidence_threshold == int(name[8:10]) / 100
         assert p.po_critical_when_present == name.endswith("_po")
-    # The default pipeline config does not change.
-    assert DEFAULT_POLICY.confidence_threshold == 0.90 and not DEFAULT_POLICY.po_critical_when_present
-    assert not DEFAULT_POLICY.fallback_tier1_on_mask
+    # Since step 12e the default is routed_t70_po. The old default stays available, exactly.
+    assert DEFAULT_POLICY.confidence_threshold == 0.70 and DEFAULT_POLICY.po_critical_when_present
+    assert DEFAULT_POLICY.fallback_tier1_on_mask
+    a, b = POLICIES["routed"].to_dict(), POLICIES["routed_t70_po"].to_dict()
+    assert {**a, "name": ""} == {**b, "name": ""}
+    old = POLICIES["routed_old_default"]
+    assert (old.confidence_threshold, old.po_critical_when_present, old.fallback_tier1_on_mask) == (0.90, False, False)
+    for legacy in ("routed_fallback", "routed_vendor_noncritical"):
+        assert POLICIES[legacy].confidence_threshold == 0.90 and not POLICIES[legacy].po_critical_when_present
 
 
 def _extract(tmp_path, raw, policy):

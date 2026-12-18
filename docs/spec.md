@@ -98,18 +98,22 @@ Note: A separator variant is never treated as a duplicate mismatch. It goes to h
 4. On failure or low confidence, escalate to Tier 2 (gpt-5) with Document Intelligence text, the page image and the failed check as context.
 5. If Tier 2 still fails, go to human review.
 6. Clean fields go to ledger matching.
-7. Before every costed action, BudgetGuard computes worst-case cost (page image tokens and max_completion_tokens included). If the next action is unaffordable, go to human review with budget_exhausted.
+7. Before every costed action, BudgetGuard computes worst-case cost (page image tokens and max_completion_tokens included). If the next action is unaffordable, go to human review with budget_exhausted, except for the Tier 1 fallback below.
 
 Line item repair provenance. When Tier 2 is asked for line items (check 4 failed, or Document Intelligence found no lines), every line amount and every unit price it returns must be printed on the page. Code takes the money-like tokens from the Document Intelligence OCR text, meaning runs of digits and separators that end in a separator and two digits (for example 163.60, 1,115.16, or the misread 1.115.16). Each token is reduced to its own digits, so a match can never straddle two numbers. OCR sometimes reads the decimal point as a colon. A colon followed by exactly two digits counts as the decimal separator only when a currency symbol or code (for example $, A$, NZ$, US$, AUD or EUR) is printed directly before the number with no space, so $7:61 reads as 7.61. A colon token with no currency symbol directly before it, such as a time like 14:30, is not money. No other OCR confusion is accepted. Each returned value is rounded to cents, reduced to digits, and must equal one of those token digit strings. Quantities are not checked. If any single value fails, the whole repair is rejected. The document keeps the Document Intelligence lines and the Tier 1 header, check 4 still fails, and it goes to human review with internal_check_failed. The rejection and the offending values are recorded in the run record and the audit log.
 
-Confidence routing on critical fields (vendor_name, abn, invoice_number, invoice_date, gst, total), using the lowest Document Intelligence confidence:
+Escalation to Tier 2 happens on any internal check or parse failure, or on low confidence. Confidence routing uses the lowest Document Intelligence confidence across the critical fields (vendor_name, abn, invoice_number, invoice_date, gst, total, without abn and gst for non-AUD invoices):
 
 | Lowest critical confidence | Route |
 |---|---|
-| 0.90 or above | Tier 1 only |
-| Below 0.90 | Tier 2 with page image, subject to BudgetGuard |
+| 0.70 or above | Tier 1 only |
+| Below 0.70 | Tier 2 with page image, subject to BudgetGuard |
 
-Below 0.70 is still tracked separately in the eval, to see how often Tier 2 rescues very low reads.
+PO rule. po_number also counts as a critical field, but only when Document Intelligence returned a PO value. A PO that Document Intelligence did not find never triggers escalation.
+
+Tier 1 fallback. When BudgetGuard masks Tier 2 and the only escalation reasons are low confidence, Tier 1 is accepted if it passed validation, and the escalation reasons record tier2_masked:accepted_tier1. If any reason is a check or parse failure, a masked Tier 2 still goes to human review with budget_exhausted.
+
+These thresholds were chosen on the two dev sets (data/synthetic and data/synthetic_hard) with a selection rule fixed before evaluation (scripts/select_router.py), and frozen in configs/final_eval.json before the test splits were run.
 
 ## 7. Decisions and reason codes
 

@@ -76,6 +76,18 @@ def test_cap_sweep_for_a_document_that_needs_tier2(tmp_path, pdf, cap, tier2_all
     d, oa = run(tmp_path, pdf, cap, {"conf": 0.5}, [completion(header()), completion(header())])
     if tier2_allowed:
         assert (d.decision, d.tier_used) == ("match", 2) and len(oa.requests) == 2
+    else:  # confidence only: the default falls back to Tier 1 when Tier 2 is masked
+        assert (d.decision, d.tier_used, d.source) == ("match", 1, "matcher")
+        assert len(oa.requests) == 1 and d.budget["masked_actions"] == ["tier2"]
+    assert D(d.budget["spent"]) <= D(cap)
+
+
+@pytest.mark.parametrize("cap, tier2_allowed", [("0.012", False), ("0.02", False), ("0.036", True)])
+def test_cap_sweep_for_a_document_that_fails_a_check(tmp_path, pdf, cap, tier2_allowed):
+    # GST 35.00 fails checks 1 and 2: not confidence only, so a masked Tier 2 goes to human review.
+    d, oa = run(tmp_path, pdf, cap, {"conf": 0.5}, [completion(header(gst="35.00")), completion(header())])
+    if tier2_allowed:
+        assert (d.decision, d.tier_used) == ("match", 2) and len(oa.requests) == 2
     else:
         assert (d.decision, d.reason_codes, d.source) == ("human_review", ["budget_exhausted"], "extraction")
         assert len(oa.requests) == 1 and d.budget["masked_actions"] == ["tier2"]
@@ -109,7 +121,7 @@ def test_masked_docintel_means_no_calls_at_all(tmp_path, pdf):
 
 
 def test_masked_tier2_never_calls_the_matcher(tmp_path, pdf):
-    d, _ = run(tmp_path, pdf, "0.02", {"conf": 0.5}, [completion(header())], matcher=ExplodingMatcher())
+    d, _ = run(tmp_path, pdf, "0.02", {"conf": 0.5}, [completion(header(gst="35.00"))], matcher=ExplodingMatcher())
     assert (d.decision, d.reason_codes, d.matched_ledger_index) == ("human_review", ["budget_exhausted"], None)
     assert d.findings == []
 

@@ -10,8 +10,14 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-# Spec 6: confidence routing on critical fields.
-CONFIDENCE_THRESHOLD = 0.90
+# Spec 6: confidence routing on critical fields. Frozen at step 12e from routed_t70_po, chosen on the two
+# dev sets by a selection rule fixed before evaluation (scripts/select_router.py). The previous default was
+# 0.90 with no PO rule and no fallback, kept as the policy routed_old_default in docagent.replay.
+CONFIDENCE_THRESHOLD = 0.70
+# po_number counts as a critical field only when DI returned a PO value.
+PO_CRITICAL_WHEN_PRESENT = True
+# When the cap masks Tier 2 and the only escalation reasons are low DI confidence, accept Tier 1.
+FALLBACK_TIER1_ON_MASK = True
 VERY_LOW_CONFIDENCE = 0.70  # tracked in the eval only, does not change routing
 CRITICAL_FIELDS = ("vendor_name", "abn", "invoice_number", "invoice_date", "gst", "total")
 AUD_ONLY_CRITICAL = ("abn", "gst")  # dropped for non-AUD invoices

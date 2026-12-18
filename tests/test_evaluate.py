@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from datetime import date
 from decimal import Decimal as D
 
@@ -158,7 +159,9 @@ def test_cap_sweep_moves_the_right_way(dataset):
     exhausted = [r["budget_exhausted"] for r in rows]
     review = [r["human_review_rate"]["k"] for r in rows]
     cost = [r["mean_cost_usd"] for r in rows]
-    assert exhausted == [2, 2, 0, 0]  # doc_0002 and doc_0003 need Tier 2
+    # doc_0002 and doc_0003 need Tier 2. At the low caps doc_0002 (confidence only) falls back to Tier 1,
+    # doc_0003 (GST check failure) is budget_exhausted.
+    assert exhausted == [1, 1, 0, 0]
     assert review == sorted(review, reverse=True) and cost == sorted(cost)
     assert summary["documents_collected"] == 3  # doc_0004 is in test and never scored on dev
     assert [p["doc_id"] for p in per_doc] == ["doc_0001", "doc_0002", "doc_0003"]
@@ -264,19 +267,90 @@ def test_final_takes_policies_from_the_config_file_only(final_paths, fake_collec
     assert rc == 2 and "final_eval.json not found" in out
 
 
-def test_one_final_run_per_collection_writes_its_marker_then_refuses(final_paths, dataset, capsys):
+CLEAN_GIT = {"commit": "f" * 40, "dirty": [], "config_committed": True}
+
+
+def freeze(col_path, data, **over):
+    """A frozen final config for the tmp collection, as configs/final_eval.json would hold it."""
+    m = json.loads((col_path / "manifest.json").read_text())
+    entry = {"collection_id": m["collection_id"], "collection": str(col_path), "data_dir": str(data),
+             "collection_git_commit": m["git"]["commit"], "ground_truth_sha256": m["ground_truth_sha256"]}
+    entry.update(over.pop("entry", {}))
+    cfg = {"policy": "routed", "policy_equals": "routed_t70_po", "policies": ["routed", "tier1_only"],
+           "cap": "0.05", "caps": ["0.02"], "collections": [entry], "git_commit": None, **over}
+    ev.FINAL_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    ev.FINAL_CONFIG.write_text(json.dumps(cfg))
+    return m["collection_id"], ["--collection", str(col_path), "--data-dir", str(data), "--split", "test", "--final"]
+
+
+@pytest.fixture
+def clean_git(monkeypatch):
+    monkeypatch.setattr(ev, "final_git_state", lambda path: dict(CLEAN_GIT))
+
+
+def test_one_final_run_per_collection_writes_its_marker_then_refuses(final_paths, dataset, clean_git, capsys):
     col_path, data = dataset  # synthetic tmp data, not the project's test split
-    cid = Collection.load(col_path).collection_id
-    ev.FINAL_CONFIG.parent.mkdir(parents=True)
-    ev.FINAL_CONFIG.write_text(json.dumps({"policies": ["routed"], "caps": ["0.02"], "cap": "0.05"}))
-    args = ["--collection", str(col_path), "--data-dir", str(data), "--split", "test", "--final"]
+    cid, args = freeze(col_path, data)
     assert ev.main(args) == 0
     marker = json.loads(ev.final_marker(cid).read_text())
-    assert set(marker) >= {"time", "git_commit", "config_hash"} and marker["collection"] == cid
-    assert (ev.final_dir(cid) / "summary.md").exists()
-    assert not (ev.FINAL_ROOT / ev.MARKER_NAME).exists()  # no global marker any more
+    assert marker["collection"] == cid and marker["git_commit"] == "f" * 40 and marker["git_dirty"] is False
+    assert marker["config_hash"] == ev.sha256_hex(ev.FINAL_CONFIG.read_bytes()) and marker["time"]
+    summary = json.loads((ev.final_dir(cid) / "summary.json").read_text())
+    assert summary["final_run"]["git_commit"] == "f" * 40 and summary["final_run"]["config_hash"] == marker["config_hash"]
+    assert [p["name"] for p in summary["policies"]] == ["routed", "tier1_only"]
+    assert not (ev.FINAL_ROOT / ev.MARKER_NAME).exists()  # no global marker
     capsys.readouterr()
     assert ev.main(args) == 2 and "already evaluated" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("git, msg", [
+    ({**CLEAN_GIT, "dirty": ["src/docagent/matcher.py"]}, "working tree is not clean"),
+    ({**CLEAN_GIT, "config_committed": False}, "differs from its committed version"),
+])
+def test_final_run_refuses_a_dirty_tree_or_an_uncommitted_config(final_paths, dataset, monkeypatch, capsys, git, msg):
+    col_path, data = dataset
+    cid, args = freeze(col_path, data)
+    monkeypatch.setattr(ev, "final_git_state", lambda path: git)
+    assert ev.main(args) == 2 and msg in capsys.readouterr().out
+    assert not ev.final_marker(cid).exists()
+
+
+@pytest.mark.parametrize("over, msg", [
+    ({"entry": {"collection_id": "someone_else"}}, "is not one of the collections frozen"),
+    ({"entry": {"data_dir": "elsewhere"}}, "differs from elsewhere frozen"),
+    ({"entry": {"collection_git_commit": "0" * 40}}, "not recorded at the commit frozen"),
+    ({"entry": {"ground_truth_sha256": "0" * 64}}, "ground truth for collection"),
+    ({"policy_equals": "routed_t90"}, "no longer equals routed_t90"),
+    ({"policy": "routed_t90"}, "is not in policies"),
+])
+def test_final_run_refuses_anything_that_drifted_from_the_frozen_config(final_paths, dataset, clean_git, capsys,
+                                                                        over, msg):
+    col_path, data = dataset
+    cid, args = freeze(col_path, data, **over)
+    assert ev.main(args) == 2 and msg in capsys.readouterr().out
+    assert not ev.final_marker(cid).exists()
+
+
+def test_final_run_reads_the_data_dir_from_the_frozen_config(final_paths, dataset, clean_git):
+    col_path, data = dataset
+    cid, args = freeze(col_path, data)
+    assert ev.main([a for a in args if a not in ("--data-dir", str(data))]) == 0
+    assert json.loads((ev.final_dir(cid) / "summary.json").read_text())["final_run"]["data_dir"] == str(data)
+
+
+def test_dirty_paths_ignore_only_the_final_outputs():
+    porcelain = ("?? results/test_final/main/summary.md\n?? results/test_final/main/.test_evaluated.json\n"
+                 " M src/docagent/evaluate.py\n?? notes.txt\nR  old.py -> new.py\n?? results/other.md\n")
+    assert ev.dirty_paths(porcelain) == ["src/docagent/evaluate.py", "notes.txt", "new.py", "results/other.md"]
+
+
+def test_the_committed_final_config_freezes_both_collections():
+    cfg = ev.load_final_config(Path(__file__).parents[1] / "configs" / "final_eval.json")
+    assert cfg["policy"] == "routed" and cfg["policy_equals"] == "routed_t70_po"
+    assert cfg["policies"] == ["routed", "tier1_only", "tier2_only", "di_only", "routed_t90", "routed_old_default"]
+    assert (cfg["cap"], cfg["caps"]) == ("0.05", ["0.012", "0.02", "0.036", "0.046"])
+    assert [c["collection_id"] for c in cfg["collections"]] == ["main", "hard"]
+    assert cfg["git_commit"] is None  # filled at run time
 
 
 def test_dev_run_writes_the_three_outputs(final_paths, dataset, capsys):
