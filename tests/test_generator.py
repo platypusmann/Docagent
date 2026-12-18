@@ -1,9 +1,13 @@
 """Tests on a full generated dataset (seed 42, n 100, PDFs rendered once per session)."""
 
+import hashlib
 import json
+import os
 from collections import Counter, defaultdict
 from decimal import Decimal
+from pathlib import Path
 
+import numpy as np
 import pypdfium2 as pdfium
 import pytest
 
@@ -274,3 +278,50 @@ def test_duplicate_pairs_share_a_split(gt):
     for r in gt:
         if r["duplicate_of"]:
             assert split[r["doc_id"]] == split[r["duplicate_of"]]
+
+
+# -------------------------------------------------- regression against the recorded datasets
+# tests/fixtures/generator_regression.json holds SHA-256 hashes of data/synthetic (seed 42, n 100),
+# data/synthetic_n1000 and data/synthetic_n5000 as generated before the hard profile existed, plus a
+# hash of every rendered page's pixels. Pixels, not PDF bytes, so the check is about what is printed.
+
+REGRESSION = json.loads((Path(__file__).parent / "fixtures" / "generator_regression.json").read_text(encoding="utf-8"))
+
+
+def _sha(p: Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def page_pixel_hash(pdf_path: Path) -> str:
+    pdf = pdfium.PdfDocument(pdf_path.read_bytes())
+    page = pdf[0]
+    img = page.render(scale=1.0).to_pil().convert("L")
+    page.close()
+    pdf.close()
+    return hashlib.sha256(np.asarray(img).tobytes() + repr(img.size).encode()).hexdigest()
+
+
+def test_default_profile_reproduces_the_recorded_seed_42_dataset(out):
+    path, _ = out
+    rec = REGRESSION["synthetic"]
+    assert (rec["seed"], rec["n"]) == (42, 100)
+    for name, digest in rec["files"].items():
+        assert _sha(path / name) == digest, name
+
+
+def test_default_profile_reproduces_every_recorded_page_pixel(out):
+    path, _ = out
+    pages = REGRESSION["synthetic"]["page_pixels"]
+    assert len(pages) == 100
+    bad = [doc for doc, digest in pages.items() if page_pixel_hash(path / "invoices" / f"{doc}.pdf") != digest]
+    assert bad == []
+
+
+@pytest.mark.skipif(os.environ.get("DOCAGENT_SLOW_TESTS") != "1",
+                    reason="n=1000 and n=5000 take about 6 minutes, set DOCAGENT_SLOW_TESTS=1")
+@pytest.mark.parametrize("name", ["synthetic_n1000", "synthetic_n5000"])
+def test_default_profile_reproduces_the_large_fields_only_datasets(name, tmp_path):
+    rec = REGRESSION[name]
+    generate(rec["seed"], rec["n"], tmp_path, render=False)
+    for f, digest in rec["files"].items():
+        assert _sha(tmp_path / f) == digest, f
