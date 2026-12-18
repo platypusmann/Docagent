@@ -443,4 +443,6 @@ def test_replay_refuses_a_changed_pdf(policy_collection):
 
 def test_all_policies_are_listed():
     assert list(POLICIES) == ["routed", "tier1_only", "tier2_only", "di_only", "routed_fallback",
-                              "routed_vendor_noncritical"]
+                              "routed_vendor_noncritical",
+                              "routed_t90", "routed_t90_po", "routed_t80", "routed_t80_po",
+                              "routed_t70", "routed_t70_po", "routed_t60", "routed_t60_po"]

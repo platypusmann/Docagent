@@ -179,6 +179,12 @@ def validate(parsed: BaseModel | None, line_items: list[LineItem] | None) -> Val
 _OCR_NUMBER = re.compile(r"\d(?:[\d.,']*\d)?")
 # Money-like: ends in a separator and exactly two digits (163.60, 1,115.16, 1.115.16).
 _MONEY_TAIL = re.compile(r"[.,]\d{2}$")
+# OCR sometimes reads the decimal point as a colon ($7:61). A colon counts as the decimal
+# separator only when a currency symbol or code sits directly before the number, so a
+# time such as 14:30 is never money. Code before symbol in the alternation, so NZ$ and
+# US$ are matched whole.
+_CURRENCY_PREFIX = r"(?:AUD|USD|EUR|GBP|NZD|NZ\$|US\$|A\$|\$|\u20ac|\u00a3)"
+_COLON_MONEY = re.compile(_CURRENCY_PREFIX + r"(\d(?:[\d.,']*\d)?):(\d{2})(?!\d)")
 _CENTS = Decimal("0.01")
 
 REPAIR_ACCEPTED = "accepted"  # every value found in the OCR text and the repaired output validated
@@ -192,8 +198,13 @@ def ocr_money_digits(text: str) -> set[str]:
 
     Each token is reduced to its digits on its own, so a match can never
     straddle two numbers. 1.115.16 (an OCR misread of 1,115.16) becomes 111516.
+    $7:61 (a colon read for the decimal point, right after a currency symbol)
+    becomes 761. A bare 14:30 is not money.
     """
-    return {re.sub(r"\D", "", t) for t in _OCR_NUMBER.findall(text or "") if _MONEY_TAIL.search(t)}
+    text = text or ""
+    tokens = {re.sub(r"\D", "", t) for t in _OCR_NUMBER.findall(text) if _MONEY_TAIL.search(t)}
+    tokens |= {re.sub(r"\D", "", whole + cents) for whole, cents in _COLON_MONEY.findall(text)}
+    return tokens
 
 
 def _value_digits(raw: str) -> str | None:
@@ -308,6 +319,8 @@ class RoutingPolicy:
     always_tier2: bool = False
     confidence_threshold: float = config.CONFIDENCE_THRESHOLD
     critical_fields: tuple[str, ...] = config.CRITICAL_FIELDS
+    # Evaluation variant: po_number counts as a critical field only when DI returned a PO value.
+    po_critical_when_present: bool = False
 
     def critical_for(self, currency: str | None) -> tuple[str, ...]:
         """The policy's critical fields, minus ABN and GST for non-AUD invoices (spec 6)."""
@@ -319,7 +332,8 @@ class RoutingPolicy:
         return {"name": self.name, "use_models": self.use_models, "run_tier1": self.run_tier1,
                 "escalate": self.escalate, "fallback_tier1_on_mask": self.fallback_tier1_on_mask,
                 "always_tier2": self.always_tier2, "confidence_threshold": self.confidence_threshold,
-                "critical_fields": list(self.critical_fields)}
+                "critical_fields": list(self.critical_fields),
+                "po_critical_when_present": self.po_critical_when_present}
 
 
 DEFAULT_POLICY = RoutingPolicy()
@@ -588,8 +602,11 @@ class Extractor:
 
     def _set_lowest(self, res: ExtractionResult, di: DIExtraction, currency: str | None) -> None:
         cur = currency or "AUD"
-        res.lowest_critical_field, res.min_critical_confidence = self._lowest_critical(
-            di, cur, self.policy.critical_for(cur))
+        fields = self.policy.critical_for(cur)
+        po = di.fields.get("po_number")
+        if self.policy.po_critical_when_present and po is not None and po.value is not None:
+            fields = (*fields, "po_number")
+        res.lowest_critical_field, res.min_critical_confidence = self._lowest_critical(di, cur, fields)
 
     @staticmethod
     def _failure_codes(ok: bool, v: Validation) -> list[str]:

@@ -48,6 +48,17 @@ POLICIES: dict[str, RoutingPolicy] = {
     "routed_vendor_noncritical": RoutingPolicy(name="routed_vendor_noncritical", critical_fields=_NOT_VENDOR),
 }
 
+# Router variants (step 12d), evaluation only. Each keeps routed_fallback's behaviour and escalates on any
+# internal check or parse failure, or when the lowest critical DI confidence is under T. The _po variants
+# also count po_number as critical when DI returned a PO value. The default pipeline config is unchanged.
+ROUTER_THRESHOLDS = (0.90, 0.80, 0.70, 0.60)
+for _t in ROUTER_THRESHOLDS:
+    for _po in (False, True):
+        _name = f"routed_t{round(_t * 100)}" + ("_po" if _po else "")
+        POLICIES[_name] = RoutingPolicy(name=_name, fallback_tier1_on_mask=True, confidence_threshold=_t,
+                                        po_critical_when_present=_po)
+ROUTER_VARIANTS = tuple(n for n in POLICIES if n.startswith("routed_t"))
+
 
 def make_policy(name: str, *, threshold: float | None = None,
                 critical_fields: tuple[str, ...] | None = None) -> RoutingPolicy:

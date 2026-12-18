@@ -242,11 +242,22 @@ class ReplayProvider:
             raise ReplayError(f"{request.doc_id}: no recorded {kind} call")
         c = found[-1]
         call, note = call_from_record(c, request.schema)
+        length_at_cap = call.usage_known and call.output_tokens > request.max_completion_tokens
+        if length_at_cap:
+            # The recorded answer came from a request with a higher output cap (a tier2_lines
+            # answer served to a plain tier2 request). Live, the API would have stopped at this
+            # request's cap: a length failure billed at the cap, with no usable output.
+            cap = request.max_completion_tokens
+            call = LLMCall(False, "length", None, "length", call.input_tokens, cap, min(call.reasoning_tokens, cap),
+                           call.latency_s, None,
+                           f"replay: recorded answer used {call.output_tokens} output tokens, this request stops at {cap}",
+                           True)
+            note = (note + "; " if note else "") + "length failure at the replayed cap"
         exact_text = c["text_hash"] == request_text_hash(request.messages, request.schema)
         self.fidelity.append({
             "doc_id": request.doc_id, "kind": kind, "recorded_kind": c["kind"],
             "exact": exact_text and c["kind"] == kind and not note,
-            "same_text": exact_text, "note": note,
+            "same_text": exact_text, "note": note, "length_at_cap": length_at_cap,
             "est_input_tokens": request.est_input_tokens, "recorded_est_input_tokens": c["est_input_tokens"],
             "actual_input_tokens": call.input_tokens,
         })

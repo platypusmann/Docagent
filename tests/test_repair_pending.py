@@ -226,3 +226,44 @@ def test_best_attempt_falls_back_to_di_when_tier1_does_not_parse(tmp_path):
     assert res.reason_codes == ["budget_exhausted"]
     assert res.best_attempt["source"] == "docintel" and res.best_attempt["invoice_number"] == "WOS-1001"
     assert res.best_attempt["total"] == "330.0" and res.best_attempt["abn"] == ABN
+
+
+# ------------------------------------------------- step 12d: colon decimal after a currency symbol
+
+def test_colon_read_for_the_decimal_point_counts_after_a_currency_symbol():
+    # doc_0011's OCR text prints the unit price as $7:61.
+    page = "Cat6 patch lead 2m\n8\n$7:61\n$60.88"
+    assert "761" in ocr_money_digits(page)
+    bad, checked = unverified_line_values(lines_header([line("60.88", "Cat6 patch lead 2m", "8", "7.61")]), page)
+    assert bad == [] and checked == 2
+
+
+@pytest.mark.parametrize("page", ["Delivered 14:30", "V8#129:10", "ABN 90 602 628:333", "AUD 7:61"])
+def test_colon_without_a_currency_symbol_directly_before_is_not_money(page):
+    assert not any(t in ocr_money_digits(page) for t in ("1430", "12910", "761"))
+    bad, _ = unverified_line_values(lines_header([line("14.30"), line("7.61")]), page)
+    assert bad == ["line_items[0].amount=14.30", "line_items[1].amount=7.61"]
+
+
+def test_currency_codes_and_prefixed_symbols_also_count():
+    assert {"5618", "123450", "1200"} <= ocr_money_digits("NZ$56:18 US$1,234:50 EUR12:00")
+
+
+def test_invented_8_35_is_still_rejected_next_to_23_35_and_2_34():
+    bad, _ = unverified_line_values(lines_header([line("8.35", "Delivery")]), "Delivery\n$23.35\n$2.34")
+    assert bad == ["line_items[0].amount=8.35"]
+
+
+def test_940_08_is_still_rejected_when_the_only_token_is_5940_comma_08():
+    # The $ misread as a 5 is not an accepted OCR confusion.
+    bad, _ = unverified_line_values(lines_header([line("940.08", "Sanitary service (additional)")]),
+                                    "Sanitary service (additional)\n5940,08")
+    assert bad == ["line_items[0].amount=940.08"]
+
+
+def test_a_back_solved_value_is_rejected_even_with_colon_tokens_on_the_page():
+    # Subtotal 185.01, first line 163.60, the model back-solves 21.41. The page prints 36.41, with a colon.
+    page = "Warehouse storage\n10\n$16.36\n$163.60\nFuel levy\n$36:41\nNet amount\n$185.01"
+    bad, _ = unverified_line_values(lines_header([line("163.60", "Warehouse storage", "10", "16.36"),
+                                                  line("21.41", "Fuel levy")]), page)
+    assert bad == ["line_items[1].amount=21.41"]
