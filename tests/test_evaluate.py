@@ -162,7 +162,8 @@ def test_cap_sweep_moves_the_right_way(dataset):
     assert review == sorted(review, reverse=True) and cost == sorted(cost)
     assert summary["documents_collected"] == 3  # doc_0004 is in test and never scored on dev
     assert [p["doc_id"] for p in per_doc] == ["doc_0001", "doc_0002", "doc_0003"]
-    assert summary["guard"]["invariant_violations"] == 0 and summary["guard"]["documents_over_cap"] == 0
+    assert summary["guard"]["invariant_violations"] == {"exact": 0, "approx": 0}
+    assert summary["guard"]["documents_over_cap"] == 0
 
 
 def test_evaluate_scores_tiers_and_rescue(dataset):
@@ -184,15 +185,23 @@ def test_evaluate_scores_tiers_and_rescue(dataset):
 
 @pytest.fixture
 def final_paths(tmp_path, monkeypatch):
-    monkeypatch.setattr(ev, "FINAL_DIR", tmp_path / "results" / "test_final")
-    monkeypatch.setattr(ev, "FINAL_MARKER", tmp_path / "results" / "test_final" / ".test_evaluated.json")
+    monkeypatch.setattr(ev, "FINAL_ROOT", tmp_path / "results" / "test_final")
     monkeypatch.setattr(ev, "FINAL_CONFIG", tmp_path / "configs" / "final_eval.json")
     monkeypatch.setattr(ev, "EVAL_ROOT", tmp_path / "eval")
     return tmp_path
 
 
-def run_main(capsys, *args):
-    rc = ev.main(["--collection", "nowhere", *args])
+@pytest.fixture
+def fake_collection(tmp_path):
+    """A collection folder with just a manifest, enough for the refusal checks."""
+    col = tmp_path / "fake_col"
+    col.mkdir()
+    (col / "manifest.json").write_text(json.dumps({"collection_id": "unit"}))
+    return col
+
+
+def run_main(capsys, *args, collection="nowhere"):
+    rc = ev.main(["--collection", str(collection), *args])
     return rc, capsys.readouterr().out
 
 
@@ -211,35 +220,61 @@ def test_final_is_only_for_test(final_paths, capsys):
     assert rc == 2 and "only for --split test" in out
 
 
-def test_final_needs_an_empty_folder(final_paths, capsys):
-    ev.FINAL_DIR.mkdir(parents=True)
-    (ev.FINAL_DIR / "old.md").write_text("x")
+def test_final_needs_a_real_collection(final_paths, capsys):
     rc, out = run_main(capsys, "--split", "test", "--final")
+    assert rc == 2 and "keyed by collection" in out
+
+
+def test_final_folder_and_marker_are_per_collection(final_paths):
+    assert ev.final_dir("hard") == ev.FINAL_ROOT / "hard"
+    assert ev.final_marker("main") == ev.FINAL_ROOT / "main" / ev.MARKER_NAME
+    assert ev.final_dir("a/../b") == ev.FINAL_ROOT / "a_.._b"
+    with pytest.raises(ValueError):
+        ev.final_dir("..")
+
+
+def test_final_needs_an_empty_folder(final_paths, fake_collection, capsys):
+    ev.final_dir("unit").mkdir(parents=True)
+    (ev.final_dir("unit") / "old.md").write_text("x")
+    rc, out = run_main(capsys, "--split", "test", "--final", collection=fake_collection)
     assert rc == 2 and "not empty" in out
 
 
-def test_second_final_run_is_refused(final_paths, capsys):
-    ev.FINAL_MARKER.parent.mkdir(parents=True)
-    ev.FINAL_MARKER.write_text(json.dumps({"time": "2027-02-01T00:00:00", "git_commit": "abc", "config_hash": "def"}))
-    rc, out = run_main(capsys, "--split", "test", "--final")
+def test_second_final_run_is_refused(final_paths, fake_collection, capsys):
+    marker = ev.final_marker("unit")
+    marker.parent.mkdir(parents=True)
+    marker.write_text(json.dumps({"time": "2027-02-01T00:00:00", "git_commit": "abc", "config_hash": "def"}))
+    rc, out = run_main(capsys, "--split", "test", "--final", collection=fake_collection)
     assert rc == 2 and "already evaluated" in out and "second final run is not allowed" in out
+    assert "collection unit" in out
 
 
-def test_final_takes_policies_from_the_config_file_only(final_paths, capsys):
-    rc, out = run_main(capsys, "--split", "test", "--final", "--policies", "routed")
+def test_another_collections_marker_does_not_block(final_paths, fake_collection, capsys):
+    other = ev.final_marker("some_other_collection")
+    other.parent.mkdir(parents=True)
+    other.write_text(json.dumps({"time": "2027-02-01T00:00:00"}))
+    rc, out = run_main(capsys, "--split", "test", "--final", collection=fake_collection)
+    assert rc == 2 and "already evaluated" not in out and "final_eval.json not found" in out
+
+
+def test_final_takes_policies_from_the_config_file_only(final_paths, fake_collection, capsys):
+    rc, out = run_main(capsys, "--split", "test", "--final", "--policies", "routed", collection=fake_collection)
     assert rc == 2 and "--policies cannot be set" in out
-    rc, out = run_main(capsys, "--split", "test", "--final")
+    rc, out = run_main(capsys, "--split", "test", "--final", collection=fake_collection)
     assert rc == 2 and "final_eval.json not found" in out
 
 
-def test_one_final_run_writes_the_marker_then_refuses(final_paths, dataset, capsys):
+def test_one_final_run_per_collection_writes_its_marker_then_refuses(final_paths, dataset, capsys):
     col_path, data = dataset  # synthetic tmp data, not the project's test split
+    cid = Collection.load(col_path).collection_id
     ev.FINAL_CONFIG.parent.mkdir(parents=True)
     ev.FINAL_CONFIG.write_text(json.dumps({"policies": ["routed"], "caps": ["0.02"], "cap": "0.05"}))
     args = ["--collection", str(col_path), "--data-dir", str(data), "--split", "test", "--final"]
     assert ev.main(args) == 0
-    marker = json.loads(ev.FINAL_MARKER.read_text())
-    assert set(marker) >= {"time", "git_commit", "config_hash"}
+    marker = json.loads(ev.final_marker(cid).read_text())
+    assert set(marker) >= {"time", "git_commit", "config_hash"} and marker["collection"] == cid
+    assert (ev.final_dir(cid) / "summary.md").exists()
+    assert not (ev.FINAL_ROOT / ev.MARKER_NAME).exists()  # no global marker any more
     capsys.readouterr()
     assert ev.main(args) == 2 and "already evaluated" in capsys.readouterr().out
 
@@ -252,7 +287,7 @@ def test_dev_run_writes_the_three_outputs(final_paths, dataset, capsys):
     out = final_paths / "eval" / "unit"
     assert {p.name for p in out.iterdir()} == {"summary.md", "summary.json", "per_doc.jsonl"}
     assert len((out / "per_doc.jsonl").read_text().splitlines()) == 3
-    assert not ev.FINAL_MARKER.exists()
+    assert not ev.FINAL_ROOT.exists()
     md = (out / "summary.md").read_text()
     assert "| line count, DI lines (Tier 1 does not extract lines) |" in md
     assert "## 10. tier2_lines repairs and pending duplicates" in md

@@ -7,9 +7,10 @@ and deterministic. Writes summary.md, summary.json and per_doc.jsonl to
 data/cache/eval/<name>/.
 
 Test split discipline: --split test needs --final, a new empty output folder
-and no earlier final run (results/test_final/.test_evaluated.json). Policies
-and caps for the final run come from configs/final_eval.json, not the command
-line. --split all is refused.
+and no earlier final run for that collection
+(results/test_final/<collection_id>/.test_evaluated.json). Each collection gets
+its own single final run. Policies and caps for the final run come from
+configs/final_eval.json, not the command line. --split all is refused.
 """
 
 from __future__ import annotations
@@ -46,8 +47,8 @@ CONF_BINS = ((0.0, 0.70, "under 0.70"), (0.70, 0.80, "0.70 to 0.80"), (0.80, 0.9
              (0.90, 0.95, "0.90 to 0.95"), (0.95, 1.01, "0.95 and above"))
 SMALL = 10
 EVAL_ROOT = Path("data/cache/eval")
-FINAL_DIR = Path("results/test_final")
-FINAL_MARKER = FINAL_DIR / ".test_evaluated.json"
+FINAL_ROOT = Path("results/test_final")
+MARKER_NAME = ".test_evaluated.json"
 FINAL_CONFIG = Path("configs/final_eval.json")
 # Which line items each field table scores. Tier 1 never extracts lines, so its line metrics are DI's lines.
 LINES_SOURCE = {"tier1": "DI lines (Tier 1 does not extract lines)", "di": "DI lines",
@@ -295,9 +296,18 @@ def planted_type(planted: str) -> str:
 
 
 def slices_of(gt: dict) -> dict:
-    return {"degraded": "degraded scan" if gt["degraded"] else "clean",
-            "currency": "AUD" if gt["expected_fields"]["currency"] == "AUD" else "foreign",
-            "template": f"template {gt['template']}", "planted": planted_type(gt["planted"])}
+    out = {"degraded": "degraded scan" if gt["degraded"] else "clean",
+           "currency": "AUD" if gt["expected_fields"]["currency"] == "AUD" else "foreign",
+           "template": f"template {gt['template']}", "planted": planted_type(gt["planted"])}
+    # Hard profile tags (spec section 8), only when the ground truth carries them.
+    if "severity" in gt:
+        out["severity"] = f"severity {gt['severity']}"
+    if "distractors" in gt:
+        out["distractor"] = "distractor" if gt["distractors"] else "no distractor"
+    return out
+
+
+TIER_SLICE_DIMS = ("severity", "distractor", "template")
 
 
 def base_doc(gt: dict, rec: dict) -> dict:
@@ -340,6 +350,13 @@ def policy_doc(rd) -> dict:
                   Decimal(0))
     model_steps = [t for t in d.extraction_trace if t["step"] != "docintel" and t["outcome"] != "blocked"]
     accepted = ex.fields if ex is not None and ex.status == "extracted" else None
+    # Model calls that went out, in order, line up one to one with the replay fidelity entries,
+    # so each ratio and each budget entry can be tagged exact or approx.
+    called = [e for e in b["ledger"] if e["allowed"] and e["kind"] != "docintel"]
+    if len(called) != len(rd.fidelity) or len(model_steps) != len(rd.fidelity):
+        raise ValueError(f"{rd.doc_id}: {len(called)} charged model calls, {len(model_steps)} trace steps, "
+                         f"{len(rd.fidelity)} replay answers")
+    fid = rd.fidelity
     return {
         "decision": d.decision, "codes": d.reason_codes, "source": d.source, "tier_used": d.tier_used,
         "abstain": abstain_cause(d.source, d.decision, d.reason_codes),
@@ -348,11 +365,15 @@ def policy_doc(rd) -> dict:
         "latency": sum(t["latency_s"] for t in d.extraction_trace if t["outcome"] != "blocked"),
         "masked": b["masked_actions"], "over_cap": b["over_cap"],
         "invariant_violations": sum(e["invariant_violated"] for e in b["ledger"]),
+        "invariant_violations_exact": sum(e["invariant_violated"] for e, f in zip(called, fid) if f["exact"]),
+        "invariant_violations_approx": sum(e["invariant_violated"] for e, f in zip(called, fid) if not f["exact"]),
+        "length_at_cap": sum(bool(f.get("length_at_cap")) for f in fid),
+        "tier2_attempted": any(e["kind"] in ("tier2", "tier2_lines") for e in b["ledger"]),
         "accepted": norm_fields(accepted) if accepted else norm_fields(None),
         "accepted_lines": line_amounts(accepted["line_items"]) if accepted else [],
         "approx_calls": sum(not f["exact"] for f in rd.fidelity), "calls": len(rd.fidelity),
-        "ratios": [(t["step"], t["actual_input_tokens"] / t["est_input_tokens"]) for t in model_steps
-                   if t["est_input_tokens"] and t["actual_input_tokens"]],
+        "ratios": [(t["step"], t["actual_input_tokens"] / t["est_input_tokens"], f["exact"])
+                   for t, f in zip(model_steps, fid) if t["est_input_tokens"] and t["actual_input_tokens"]],
         "line_repair": d.line_repair["status"] if d.line_repair else None,
         "line_repair_unverified": d.line_repair["unverified"] if d.line_repair else [],
         "pending_registered": d.pending["registered"] if d.pending else None,
@@ -494,20 +515,26 @@ def evaluate(collection: Collection, data_dir: Path, split: str, policies: list,
     s["cap_sweep"] = sweep
 
     # 9. Guard checks over every enforced replay, and the blind (guard off) overspend.
-    ratios: dict[str, list[float]] = defaultdict(list)
-    violations = over = 0
+    # Exact calls answer the very request that was recorded. Approx calls answer a different
+    # request (other reason text or kind), so their guard numbers say less about live behaviour.
+    ratios: dict[tuple[str, str], list[float]] = defaultdict(list)
+    violations = {"exact": 0, "approx": 0}
+    over = length_at_cap = 0
     for (name, c, enforce), pd in pdocs.items():
         if not enforce:
             continue
         for x in pd.values():
-            for kind, r in x["ratios"]:
-                ratios[kind].append(r)
-            violations += x["invariant_violations"]
+            for kind, r, exact in x["ratios"]:
+                ratios[(kind, "exact" if exact else "approx")].append(r)
+            violations["exact"] += x["invariant_violations_exact"]
+            violations["approx"] += x["invariant_violations_approx"]
             over += x["over_cap"]
+            length_at_cap += x["length_at_cap"]
     s["guard"] = {
-        "actual_over_estimated_input": {k: {"calls": len(v), "min": min(v), "mean": statistics.fmean(v),
-                                            "max": max(v)} for k, v in sorted(ratios.items())},
+        "actual_over_estimated_input": {f"{k} {m}": {"calls": len(v), "min": min(v), "mean": statistics.fmean(v),
+                                                     "max": max(v)} for (k, m), v in sorted(ratios.items())},
         "invariant_violations": violations, "documents_over_cap": over,
+        "replay_length_failures": length_at_cap,
         "blind_over_cap": {c: sum(x["over_cap"] for x in pdocs[(routed.name, c, False)].values()) for c in caps},
     }
 
@@ -529,9 +556,25 @@ def evaluate(collection: Collection, data_dir: Path, split: str, policies: list,
         })
     s["repairs_and_pending"] = sorted(repairs, key=lambda r: (Decimal(r["cap"]), r["policy"]))
 
+    # 11. Tier and routed slices by severity, distractor and template (hard profile tags when present).
+    tier_slices: dict[str, dict] = {}
+    present = [dim for dim in TIER_SLICE_DIMS if all(dim in slices_of(gts[i]) for i in base)]
+    for dim in present:
+        groups = defaultdict(list)
+        for i in base:
+            groups[slices_of(gts[i])[dim]].append(i)
+        tier_slices[dim] = {val: {
+            "n": len(ids), "small": len(ids) < SMALL,
+            **{f"{src}_all_fields_right": rate(sum(base[i]["right"][src] for i in ids), len(ids))
+               for src in ("tier1", "tier2", "di")},
+            "routed_agreement": rate(sum(rp[i]["decision"] == gts[i]["expected_decision"] for i in ids), len(ids))
+            if rp is not None else None,
+        } for val, ids in sorted(groups.items())}
+    s["tier_slices"] = {"dims": tier_slices, "skipped": [d for d in TIER_SLICE_DIMS if d not in present]}
+
     keep = ("decision", "codes", "source", "tier_used", "abstain", "spent", "spent_no_di", "tokens", "latency",
             "masked", "over_cap", "approx_calls", "calls", "line_repair", "line_repair_unverified",
-            "pending_registered", "pending_hits")
+            "pending_registered", "pending_hits", "tier2_attempted", "length_at_cap")
     per_doc = []
     for i, b in base.items():
         per_doc.append({
@@ -671,12 +714,19 @@ def render(s: dict) -> str:
     add("")
     g = s["guard"]
     add("## 9. Guard checks")
-    add("| call kind | calls | min actual/est | mean | max |")
-    add("|---|---|---|---|---|")
-    for k, v in g["actual_over_estimated_input"].items():
-        add(f"| {k} | {v['calls']} | {v['min']:.3f} | {v['mean']:.3f} | {v['max']:.3f} |")
+    add("Exact calls answer the very request that was recorded. Approx calls answer a different request, so they "
+        "say less about live behaviour.")
     add("")
-    add(f"Invariant violations: {g['invariant_violations']}. Documents over cap with the guard on: "
+    add("| call kind | replay | calls | min actual/est | mean | max |")
+    add("|---|---|---|---|---|---|")
+    for k, v in g["actual_over_estimated_input"].items():
+        kind, mode = k.rsplit(" ", 1)
+        add(f"| {kind} | {mode} | {v['calls']} | {v['min']:.3f} | {v['mean']:.3f} | {v['max']:.3f} |")
+    add("")
+    iv = g["invariant_violations"]
+    add(f"Invariant violations: exact calls {iv['exact']}, approx calls {iv['approx']}. Replayed answers longer than "
+        f"the replayed request's output cap, turned into length failures: {g.get('replay_length_failures', 0)}. "
+        f"Documents over cap with the guard on: "
         f"{g['documents_over_cap']}. Routed with the guard off (blind), documents over cap: "
         + ", ".join(f"cap {c}: {n}" for c, n in g["blind_over_cap"].items()) + ".")
     if s.get("repairs_and_pending"):
@@ -699,10 +749,51 @@ def render(s: dict) -> str:
                 f"{ids(rp['rejected'])} | {ids(rp['failed_validation'])} | {len(r['pending_registered'])} | "
                 f"{ids(r['pending_not_registered'])} | {ids(r['pending_duplicate_hits'])} | "
                 f"{ids(r['pending_near_duplicate_hits'])} |")
+    ts = s.get("tier_slices")
+    if ts is not None:
+        add("")
+        add("## 11. Tier and routed slices")
+        if ts["dims"]:
+            add(f"All-fields-right rates for Tier 1, Tier 2 and DI on every document, and routed agreement at cap "
+                f"{s['cap']}.")
+            add("")
+            add("| slice | value | n | Tier 1 all fields right | Tier 2 all fields right | DI all fields right | "
+                "routed agreement |")
+            add("|---|---|---|---|---|---|---|")
+            for dim, vals in ts["dims"].items():
+                for val, m in vals.items():
+                    agree = fmt_rate(m["routed_agreement"]) if m["routed_agreement"] else "n/a"
+                    add(f"| {dim} | {val} | {m['n']}{' (under 10)' if m['small'] else ''} | "
+                        f"{fmt_rate(m['tier1_all_fields_right'])} | {fmt_rate(m['tier2_all_fields_right'])} | "
+                        f"{fmt_rate(m['di_all_fields_right'])} | {agree} |")
+        if ts["skipped"]:
+            add("")
+            add(f"Skipped: {', '.join(ts['skipped'])}. This ground truth has no such tags (the hard profile adds "
+                f"severity and distractor tags).")
     return "\n".join(out)
 
 
 # --------------------------------------------------------------------- CLI
+
+def collection_id_of(collection: Path) -> str | None:
+    """The collection id from its manifest, without loading the records. None if there is no manifest."""
+    mf = Path(collection) / "manifest.json"
+    if not mf.exists():
+        return None
+    return json.loads(mf.read_text(encoding="utf-8")).get("collection_id")
+
+
+def final_dir(collection_id: str) -> Path:
+    """One final run folder per collection: results/test_final/<collection_id>."""
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", collection_id)
+    if safe in ("", ".", ".."):
+        raise ValueError(f"unusable collection id {collection_id!r}")
+    return FINAL_ROOT / safe
+
+
+def final_marker(collection_id: str) -> Path:
+    return final_dir(collection_id) / MARKER_NAME
+
 
 def check_split_args(args: argparse.Namespace) -> str | None:
     """Every test split refusal, checked before anything is replayed. Returns the refusal or None."""
@@ -716,13 +807,21 @@ def check_split_args(args: argparse.Namespace) -> str | None:
         return None
     if not args.final:
         return "--split test needs --final. The test split is evaluated once, at the end."
-    if FINAL_MARKER.exists():
-        m = json.loads(FINAL_MARKER.read_text(encoding="utf-8"))
-        return (f"the test split was already evaluated at {m.get('time')} (commit "
+    cid = collection_id_of(args.collection)
+    if not cid:
+        return (f"{Path(args.collection) / 'manifest.json'} not found or has no collection_id. The final run is "
+                f"keyed by collection, so it needs a real collection.")
+    try:
+        marker, out = final_marker(cid), final_dir(cid)
+    except ValueError as e:
+        return str(e)
+    if marker.exists():
+        m = json.loads(marker.read_text(encoding="utf-8"))
+        return (f"the test split of collection {cid} was already evaluated at {m.get('time')} (commit "
                 f"{(m.get('git_commit') or 'unknown')[:12]}, config {(m.get('config_hash') or '')[:12]}). "
-                f"See {FINAL_MARKER}. A second final run is not allowed.")
-    if FINAL_DIR.exists() and any(FINAL_DIR.iterdir()):
-        return f"{FINAL_DIR} is not empty. The final run needs a new, empty output folder."
+                f"See {marker}. A second final run is not allowed.")
+    if out.exists() and any(out.iterdir()):
+        return f"{out} is not empty. The final run needs a new, empty output folder."
     given = [o for o in ("policies", "caps", "cap", "threshold", "critical_fields", "out")
              if getattr(args, o) is not None]
     if given:
@@ -758,7 +857,7 @@ def main(argv: list[str] | None = None) -> int:
         cfg, config_hash = json.loads(raw), sha256_hex(raw)
         names, caps, cap = cfg["policies"], [str(c) for c in cfg["caps"]], str(cfg["cap"])
         threshold, critical = cfg.get("threshold"), cfg.get("critical_fields")
-        out_dir = FINAL_DIR
+        out_dir = final_dir(collection_id_of(args.collection))
     else:
         names = list(POLICIES) if args.policies in (None, "all") else [n.strip() for n in args.policies.split(",")]
         caps = list(config.CAP_SWEEP_USD) if args.caps in (None, "sweep") else [c.strip() for c in args.caps.split(",")]
@@ -790,8 +889,9 @@ def main(argv: list[str] | None = None) -> int:
             fh.write(json.dumps(_j(row)) + "\n")
     if args.final:
         git = _git_state()
-        FINAL_MARKER.parent.mkdir(parents=True, exist_ok=True)
-        FINAL_MARKER.write_text(json.dumps({"time": datetime.now(timezone.utc).isoformat(),
+        marker = final_marker(collection.collection_id)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(json.dumps({"time": datetime.now(timezone.utc).isoformat(),
                                             "git_commit": git.get("commit"), "git_dirty": git.get("dirty"),
                                             "config_hash": config_hash, "collection": collection.collection_id},
                                            indent=1) + "\n", encoding="utf-8")

@@ -89,6 +89,10 @@ Records keep key insertion order. DI field order feeds the prompt text, so sorti
 | `di_only` | No model calls. DI values are mapped straight into the LLM string schema and go through the same `validate()` and the matcher. INTERPRETATION: DI confidence is ignored, as in tier1_only |
 | `routed_fallback` | INTERPRETATION: like routed, but when the cap masks Tier 2 and Tier 1 passed validation with low DI confidence as the only escalation reason, Tier 1 is accepted instead of going to human review. The escalation reasons record `tier2_masked:accepted_tier1` |
 | `routed_vendor_noncritical` | Like routed, with vendor_name removed from the critical field list |
+| `routed_t90`, `routed_t80`, `routed_t70`, `routed_t60` | Router variants (step 12d). routed_fallback behaviour, escalating on any internal check or parse failure or when the lowest critical DI confidence is under 0.90, 0.80, 0.70 or 0.60 |
+| `routed_t90_po` to `routed_t60_po` | The same, with po_number counted as a critical field only when DI returned a PO value |
+
+`scripts/select_router.py` applies the selection rule fixed before any variant was evaluated: 0 unsafe passes at every cap on both dev sets, then the fewest documents disagreeing with the expected decision at cap 0.05 summed over both sets, then the lower summed mean cost, then the higher threshold. The default pipeline config does not change.
 
 Any policy also takes a confidence threshold, a critical field list and a per-document cap (`--threshold`, `--critical-fields`, `--cap` and `--caps`).
 
@@ -96,7 +100,7 @@ Any policy also takes a confidence threshold, a critical field list and a per-do
 
 Tier 2 outputs were recorded under the default config's escalation reasons, or `evaluation_second_read` when the default would not escalate. Under another config the real Tier 2 prompt could have carried different reason text, for example a lower threshold that escalates for a different field, or tier2_only with no earlier attempt at all. Replay returns the recorded Tier 2 answer anyway. This is an approximation: it assumes Tier 2 would have answered the same with different reason text. Every replayed call is compared with the recording by a text-only request hash. The report shows `approx replay calls` per policy so it is clear how much of each result rests on the approximation. Under the default config the count is 0.
 
-When a policy asks for plain `tier2` but the recording is `tier2_lines`, the recorded line items are dropped and the call counts as approximate.
+When a policy asks for plain `tier2` but the recording is `tier2_lines`, the recorded line items are dropped and the call counts as approximate. If that recorded answer used more output tokens than the replayed request allows, the replay returns what the live API would at the cap: a length failure, billed at the cap, with no usable output. The pipeline handles it exactly like a live length failure, and the call counts as approximate.
 
 ### Equivalence test
 
@@ -114,8 +118,9 @@ All rates come with a 95 percent Wilson interval and their counts. Any rate over
 6. DI confidence calibration: for each critical field, bins of DI confidence (under 0.70, 0.70 to 0.80, 0.80 to 0.90, 0.90 to 0.95, 0.95 and above) against the correctness of the DI value and of Tier 1.
 7. Slices for routed at the main cap: degraded scan or clean, foreign or AUD, template, and planted type (the planted label without its trailing number).
 8. Cap sweep: for each cap and policy, human review rate, budget_exhausted count, unsafe passes, accuracy among non-abstained documents and mean cost.
-9. Guard checks across every enforced replay: min, mean and max of actual over estimated input tokens per call kind, invariant violations, documents over cap, and the number of documents over cap with the guard off (blind mode, routed) at each cap.
+9. Guard checks across every enforced replay: min, mean and max of actual over estimated input tokens per call kind, shown separately for exact and approximate calls, invariant violations counted separately for each, replayed answers turned into length failures, documents over cap, and the number of documents over cap with the guard off (blind mode, routed) at each cap.
 10. tier2_lines repairs and pending duplicates, for each cap and policy: tier2_lines calls, repairs accepted, rejected by the provenance check (spec section 6) and failing validation, documents registered as pending and not registered, and duplicate and near_duplicate hits on pending documents (spec section 5, duplicate check 3), each with document ids.
+11. Tier and routed slices: Tier 1, Tier 2 and DI all-fields-right rates and routed agreement at the main cap, by severity (0 to 3), distractor present or not, and template. Severity and distractor need the hard profile tags and are skipped, with a note, for ground truth without them.
 
 ### Scoring rules (INTERPRETATION)
 
@@ -132,8 +137,9 @@ A value that is present but cannot be parsed counts as wrong. A missing GST on a
 
 ## Test split discipline
 
-- `--split test` is refused unless `--final` is passed, `results/test_final/` is new or empty, and `results/test_final/.test_evaluated.json` does not exist.
-- A successful final run writes that marker with the time, git commit and config hash. A second final run is refused.
+- Each collection gets its own single final run. The folder and marker are keyed by the collection id from its manifest: `results/test_final/<collection_id>/` and `results/test_final/<collection_id>/.test_evaluated.json`.
+- `--split test` is refused unless `--final` is passed, the collection has a manifest with a collection id, that collection's folder is new or empty, and its marker does not exist.
+- A successful final run writes the marker with the time, git commit, config hash and collection id. A second final run on the same collection is refused. A marker for another collection does not block it.
 - The final run takes its policies and caps from `configs/final_eval.json` only. Setting `--policies`, `--caps`, `--cap`, `--threshold`, `--critical-fields` or `--out` with `--final` is refused. The file holds `policies`, `caps`, `cap` and optionally `threshold` and `critical_fields`.
 - `--split all` is refused. `--final` with dev is refused.
 - The collector never compares anything with ground truth.
