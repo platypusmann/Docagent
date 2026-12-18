@@ -1,0 +1,8 @@
+{
+ "time": "2026-12-18T08:41:47.495271+00:00",
+ "git_commit": "996b038680f41b9a5a24e8750a9ce53d1c5d9d8f",
+ "git_dirty": false,
+ "config_hash": "0b61cb4051628ea8793ed08fe42b7a5cdfc7e452e130ceaec75328e50a2a4b8a",
+ "config": "configs\\final_eval.json",
+ "collection": "hard"
+}
